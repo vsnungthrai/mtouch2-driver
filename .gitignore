@@ -1,0 +1,8 @@
+# Local machine state (created by the demo and driver; screen calibration is per installation)
+settings.json
+settings.*.json
+presets.json
+__pycache__/
+*.pyc
+# Analysis outputs; regenerate with tools/frames.py
+*.npy
