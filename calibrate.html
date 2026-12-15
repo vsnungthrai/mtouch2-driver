@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MTouch2 screen calibration</title>
+<style>
+  :root { color-scheme: dark; --ok:#7ee2a8; --hit:#ffb347; --muted:#8b95a3; --bad:#fc8181; }
+  html, body { margin:0; height:100%; background:#000; color:#e6e9ee; font:16px/1.5 system-ui, sans-serif; overflow:hidden; cursor:default; }
+  #stage { position:fixed; inset:0; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; }
+  .panel { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); text-align:center; max-width:640px; padding:24px 32px;
+           background:rgba(20,24,30,.92); border:1px solid #2c333c; border-radius:14px; }
+  .panel h1 { font-size:24px; margin:0 0 8px; }
+  .panel p { color:var(--muted); margin:8px 0; }
+  .panel ol { text-align:left; color:#c9d1dc; margin:12px 0; padding-left:22px; }
+  .hud { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); text-align:center; pointer-events:none; }
+  .hud .msg { font-size:26px; font-weight:600; }
+  .hud .sub { color:var(--muted); margin-top:6px; }
+  .keys { position:absolute; left:0; right:0; bottom:18px; text-align:center; color:var(--muted); font-size:14px; }
+  kbd { background:#2c333c; border-radius:4px; padding:1px 6px; font:inherit; font-size:13px; color:#e6e9ee; }
+  button { font:inherit; border:0; border-radius:8px; padding:10px 20px; margin:6px; cursor:pointer; background:#2b6cb0; color:#fff; }
+  button.secondary { background:#2c333c; }
+  .good { color:var(--ok); } .warn { color:var(--hit); } .bad { color:var(--bad); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv"></canvas></div>
+
+<div class="panel" id="intro">
+  <h1>Touchscreen calibration</h1>
+  <p>Do this on the big touchscreen. If this window is on the laptop screen, drag it onto the touchscreen first.</p>
+  <ol>
+    <li>Click <b>Start</b>; the page goes full screen.</li>
+    <li>Keep your hands off the touchscreen for a moment.</li>
+    <li>Nine targets appear one at a time. Tap the centre of each target <b>firmly, twice</b>.</li>
+    <li>Review the result and press <kbd>Enter</kbd> to save.</li>
+  </ol>
+  <p id="introWarn" class="warn"></p>
+  <button id="start">Start</button>
+</div>
+
+<div class="hud" id="hud" hidden>
+  <div class="msg" id="msg"></div>
+  <div class="sub" id="sub"></div>
+</div>
+
+<div class="panel" id="done" hidden>
+  <h1>Calibration result</h1>
+  <p id="quality"></p>
+  <p>Lines show how far each tap was from its target after correction.</p>
+  <button id="save">Save (Enter)</button>
+  <button id="redoLast" class="secondary">Redo last target (Backspace)</button>
+  <button id="restart" class="secondary">Start over (R)</button>
+</div>
+
+<div class="panel" id="saved" hidden>
+  <h1 class="good">Saved</h1>
+  <p>The driver will use this calibration. You can close this page.</p>
+  <p>If you started with <code>calibrate.sh</code>, press <kbd>Ctrl+C</kbd> in its terminal to restart the driver.</p>
+</div>
+
+<div class="keys" id="keys" hidden><kbd>Backspace</kbd> redo target · <kbd>R</kbd> start over · <kbd>Esc</kbd> cancel</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+let cal = null, flash = 0, lastTaps = '';
+const post = (p) => fetch('/calibration/' + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+
+function resize() { cv.width = innerWidth * devicePixelRatio; cv.height = innerHeight * devicePixelRatio; draw(); }
+addEventListener('resize', resize);
+
+function target(x, y, r, color, width) {
+  const s = devicePixelRatio;
+  ctx.strokeStyle = color; ctx.lineWidth = width * s;
+  ctx.beginPath(); ctx.arc(x, y, r * s, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.arc(x, y, r * s * 0.35, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x - r * 1.6 * s, y); ctx.lineTo(x + r * 1.6 * s, y);
+  ctx.moveTo(x, y - r * 1.6 * s); ctx.lineTo(x, y + r * 1.6 * s); ctx.stroke();
+}
+
+function draw() {
+  const W = cv.width, H = cv.height, s = devicePixelRatio;
+  ctx.clearRect(0, 0, W, H);
+  if (!cal || !cal.active) return;
+  cal.targets.forEach(([tx, ty], i) => {
+    const x = tx * W, y = ty * H;
+    if (i < cal.idx) { ctx.fillStyle = '#2f855a'; ctx.beginPath(); ctx.arc(x, y, 6 * s, 0, 7); ctx.fill(); }
+    else if (i === cal.idx && !cal.result) {
+      const pulse = flash > 0 ? 1 + flash * 0.6 : 1;
+      target(x, y, 34 * pulse, flash > 0 ? '#ffb347' : '#ffffff', 3);
+      for (let k = 0; k < cal.need; k++) {   // tap progress dots under the target
+        ctx.fillStyle = k < cal.taps[i] ? '#ffb347' : '#3a434e';
+        ctx.beginPath(); ctx.arc(x + (k - (cal.need - 1) / 2) * 22 * s, y + 70 * s, 7 * s, 0, 7); ctx.fill();
+      }
+    } else if (!cal.result) { ctx.fillStyle = '#3a434e'; ctx.beginPath(); ctx.arc(x, y, 4 * s, 0, 7); ctx.fill(); }
+  });
+  if (cal.result) {
+    cal.targets.forEach(([tx, ty], i) => {
+      const e = cal.result.errors[i], x = tx * W, y = ty * H;
+      const col = e < 0.015 ? '#7ee2a8' : e < 0.04 ? '#ffb347' : '#fc8181';
+      target(x, y, 16, col, 2);
+      ctx.fillStyle = col; ctx.font = `${13 * s}px system-ui`;
+      ctx.fillText(`${(e * 100).toFixed(1)}%`, x + 24 * s, y - 20 * s);
+    });
+  }
+}
+
+function render() {
+  const collecting = cal && cal.active && !cal.result;
+  $('intro').hidden = !!(cal && cal.active) || !$('saved').hidden;
+  $('hud').hidden = !collecting;
+  $('keys').hidden = !(cal && cal.active);
+  $('done').hidden = !(cal && cal.result);
+  if (collecting) {
+    $('msg').textContent = `Target ${cal.idx + 1} of ${cal.total}`;
+    $('sub').textContent = cal.message;
+    // keep the text away from the target in the middle of the screen
+    $('hud').style.top = cal.targets[cal.idx][1] === 0.5 ? '30%' : '50%';
+  }
+  if (cal && cal.result) {
+    const mean = cal.result.mean * 100, max = cal.result.max * 100;
+    const cls = max < 1.5 ? 'good' : max < 4 ? 'warn' : 'bad';
+    const word = max < 1.5 ? 'Very good' : max < 4 ? 'Usable' : 'Poor – consider redoing the red targets';
+    $('quality').innerHTML = '';
+    const b = document.createElement('b'); b.className = cls; b.textContent = word;
+    $('quality').append(b, ` · average error ${mean.toFixed(1)}% of the screen, worst ${max.toFixed(1)}%`);
+  }
+  draw();
+}
+
+const es = new EventSource('/stream');
+es.onmessage = (ev) => {
+  const d = JSON.parse(ev.data);
+  const prevTaps = lastTaps; cal = d.calibration; lastTaps = JSON.stringify(cal.taps) + cal.idx;
+  if (prevTaps && prevTaps !== lastTaps) flash = 1;
+  $('introWarn').textContent = d.status === 'live' ? '' : `Touchscreen status: ${d.status}`;
+  render();
+};
+es.onerror = () => { $('introWarn').textContent = 'Lost connection to the demo server. Is it still running?'; };
+setInterval(() => { if (flash > 0) { flash = Math.max(0, flash - 0.1); draw(); } }, 30);
+
+async function start() {
+  $('saved').hidden = true;
+  await post('start');
+  // Full screen is a nicety: don't wait on it (some browsers never settle the promise).
+  if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+}
+async function save() {
+  const r = await post('save');
+  if (r.ok) { $('saved').hidden = false; cal = null; render(); if (document.fullscreenElement) document.exitFullscreen(); }
+}
+$('start').onclick = start;
+$('save').onclick = save;
+$('redoLast').onclick = () => post('back');
+$('restart').onclick = () => post('start');
+addEventListener('keydown', (e) => {
+  if (!cal || !cal.active) { if (e.key === 'Enter' && $('saved').hidden) start(); return; }
+  if (e.key === 'Enter' && cal.result) save();
+  else if (e.key === 'Backspace') { e.preventDefault(); post('back'); }
+  else if (e.key === 'r' || e.key === 'R') post('start');
+  else if (e.key === 'Escape') { post('cancel'); if (document.fullscreenElement) document.exitFullscreen(); }
+});
+resize();
+</script>
+</body>
+</html>

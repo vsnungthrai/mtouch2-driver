@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MTouch2 live demo</title>
+<style>
+  :root { color-scheme: dark; --bg:#111418; --panel:#1a1f25; --line:#2c333c; --text:#e6e9ee; --muted:#8b95a3;
+          --hit:#ffb347; --ok:#7ee2a8; --accent:#3182ce; --warn:#f6ad55; --bad:#fc8181; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--text); padding:20px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.sub { margin:0 0 16px; color:var(--muted); }
+  .bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
+  .pill { background:var(--panel); border:1px solid var(--line); border-radius:999px; padding:4px 12px; }
+  .pill b { font-variant-numeric: tabular-nums; }
+  #status.live { color:var(--ok); } #status.busy { color:var(--hit); }
+  button, select, input[type=text] { font:inherit; border-radius:6px; }
+  button { background:#2b6cb0; color:white; border:0; padding:6px 14px; cursor:pointer; }
+  button:hover { background:var(--accent); }
+  button.secondary { background:#2c333c; } button.secondary:hover { background:#3a434e; }
+  button.danger { background:#742a2a; } button.danger:hover { background:#9b2c2c; }
+  button:disabled { opacity:.5; cursor:default; }
+  select, input[type=text] { background:#0b0d10; color:var(--text); border:1px solid var(--line); padding:6px 8px; }
+  .banner { display:none; background:#3c2a10; border:1px solid #7b5a1f; color:var(--warn); border-radius:8px; padding:8px 12px; margin-bottom:16px; align-items:center; gap:12px; }
+  .banner.show { display:flex; }
+  .layout { display:grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap:16px; }
+  .layout .wide { grid-column: 1 / -1; }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .card h2 { font-size:14px; margin:0 0 10px; font-weight:600; }
+  canvas { width:100%; height:auto; display:block; border-radius:6px; background:#0b0d10; }
+  #heat { image-rendering: pixelated; }
+  .legend { display:flex; justify-content:space-between; color:var(--muted); font-size:12px; margin-top:6px; gap:8px; }
+  .scale { height:8px; border-radius:4px; margin-top:8px; background:linear-gradient(90deg,#3b82f6,#0b0d10 50%,#ef4444); }
+
+  .two { display:grid; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr); gap:24px; }
+  @media (max-width: 900px) { .two { grid-template-columns: 1fr; } }
+  .meter { position:relative; height:34px; background:#0b0d10; border-radius:6px; overflow:hidden; border:1px solid var(--line); }
+  .meter .fill { position:absolute; inset:0 auto 0 0; width:0; background:linear-gradient(90deg,#2f855a,#7ee2a8); }
+  .meter .fill.below { background:linear-gradient(90deg,#2c5282,#4a90d9); }
+  .meter .mark { position:absolute; top:0; bottom:0; width:2px; }
+  .meter .mark.thr { background:#fff; width:3px; }
+  .meter .mark.idle { background:#a0aec0; opacity:.8; }
+  .meter .mark.touch { background:var(--hit); }
+  .meter-labels { position:relative; height:18px; font-size:11px; color:var(--muted); margin-top:3px; }
+  .meter-labels span { position:absolute; transform:translateX(-50%); white-space:nowrap; }
+  .readout { display:flex; align-items:baseline; gap:12px; margin:0 0 8px; flex-wrap:wrap; }
+  .readout .big { font-size:28px; font-weight:600; font-variant-numeric: tabular-nums; }
+  .badge { border-radius:999px; padding:2px 10px; font-size:12px; font-weight:600; background:#2c333c; color:var(--muted); }
+  .badge.on { background:#22543d; color:var(--ok); }
+  .steps { margin-top:16px; display:grid; gap:10px; }
+  .step { display:grid; grid-template-columns: 1fr auto; gap:4px 12px; align-items:center; padding:10px; border:1px solid var(--line); border-radius:8px; }
+  .step .desc { color:var(--muted); font-size:12px; grid-column:1; }
+  .step .res { font-size:12px; grid-column:1 / -1; font-variant-numeric: tabular-nums; }
+  .progress { height:4px; background:#0b0d10; border-radius:2px; grid-column:1 / -1; overflow:hidden; }
+  .progress div { height:100%; width:0; background:var(--hit); }
+  .suggest { color:var(--warn); }
+
+  .stats { display:grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap:8px; margin:10px 0; }
+  .stat { background:#0b0d10; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .stat .v { font-size:20px; font-weight:600; font-variant-numeric: tabular-nums; }
+  .stat .l { color:var(--muted); font-size:12px; }
+  .stat.bad .v { color:var(--bad); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:8px; }
+  .row label { color:var(--muted); font-size:12px; }
+
+  details.group { border:1px solid var(--line); border-radius:8px; margin-bottom:10px; }
+  details.group > summary { cursor:pointer; padding:10px 12px; font-weight:600; list-style:none; display:flex; justify-content:space-between; }
+  details.group > summary::after { content:'▸'; color:var(--muted); }
+  details.group[open] > summary::after { content:'▾'; }
+  details.group > summary .hint { color:var(--muted); font-weight:400; font-size:12px; margin-left:8px; flex:1; }
+  .group-body { padding:2px 12px 6px; display:grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap:4px 24px; }
+  .ctl { display:grid; grid-template-columns: 1fr auto; gap:2px 12px; margin-bottom:12px; }
+  .ctl label { font-weight:600; }
+  .ctl .recal-tag { color:var(--warn); font-weight:400; font-size:11px; margin-left:6px; }
+  .ctl output { font-variant-numeric: tabular-nums; color:var(--ok); }
+  .ctl output.changed { color:var(--hit); }
+  .ctl input[type=range], .ctl select { grid-column:1 / -1; width:100%; accent-color: var(--accent); }
+  .ctl .help { grid-column:1 / -1; color:var(--muted); font-size:12px; }
+  .checks { display:flex; gap:18px; margin-bottom:12px; }
+  .checks label { display:flex; gap:6px; align-items:center; cursor:pointer; }
+  .saved { color:var(--muted); font-size:12px; margin-left:8px; }
+  .good-text { color:var(--ok); }
+</style>
+</head>
+<body>
+<h1>MTouch2 live demo</h1>
+<p class="sub">Raw sensor readings, detected touches, calibration and configuration testing. Settings apply instantly and are saved for the driver.</p>
+<div class="bar">
+  <span class="pill">Status: <b id="status">connecting…</b></span>
+  <span class="pill">Frames/s: <b id="fps">–</b></span>
+  <span class="pill">Ignored noisy cells: <b id="masked">–</b></span>
+  <span class="pill">Active cells: <b id="activeCells">0</b></span>
+  <span class="pill">Fingers now: <b id="fingers">0</b></span>
+  <button id="recal" title="Re-learn the idle level. Keep the screen untouched for 2 s.">Recalibrate baseline</button>
+  <button id="clear" class="secondary">Clear drawing</button>
+</div>
+<div class="banner" id="recalBanner">Noise floor or glitchy-cell masking changed. These apply after recalibrating.
+  <button id="recal2">Recalibrate now</button></div>
+
+<div class="layout">
+  <div class="card wide">
+    <h2>Touch calibration</h2>
+    <div class="two">
+      <div>
+        <div class="readout">
+          <span class="big" id="strength">0</span>
+          <span>touch strength (threshold <b id="thrRead">–</b>)</span>
+          <span class="badge" id="touchBadge">no touch</span>
+        </div>
+        <div class="meter">
+          <div class="fill" id="fill"></div>
+          <div class="mark idle" id="markIdle" hidden title="Strongest idle noise measured"></div>
+          <div class="mark touch" id="markTouch" hidden title="Typical touch strength measured"></div>
+          <div class="mark thr" id="markThr" title="Detection threshold"></div>
+        </div>
+        <div class="meter-labels" id="meterLabels"></div>
+      </div>
+      <div class="steps" style="margin-top:0">
+        <div class="step">
+          <div><b>1. Idle test</b></div>
+          <button id="mIdle">Run (5 s)</button>
+          <div class="desc">Hands off. Measures noise and counts false touches with the current settings.</div>
+          <div class="progress"><div id="pIdle"></div></div>
+          <div class="res" id="rIdle">Not measured yet</div>
+        </div>
+        <div class="step">
+          <div><b>2. Measure your touches</b></div>
+          <button id="mTouch">Run (3 s)</button>
+          <div class="desc">Press, tap and drag the way you normally would for the whole 3 seconds.</div>
+          <div class="progress"><div id="pTouch"></div></div>
+          <div class="res" id="rTouch">Not measured yet</div>
+        </div>
+        <div class="step">
+          <div><b>3. Apply</b> <span class="suggest" id="suggestText">Run both to get a suggestion</span></div>
+          <button id="useSuggest" disabled>Use suggested threshold</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card wide">
+    <h2>Configurations and results</h2>
+    <div class="two">
+      <div>
+        <div class="row">
+          <label for="presetSel">Preset</label>
+          <select id="presetSel"></select>
+          <button id="presetLoad">Load</button>
+          <button id="presetDelete" class="danger" title="Delete this saved preset">Delete</button>
+        </div>
+        <div class="row">
+          <label for="presetName">Save current as</label>
+          <input type="text" id="presetName" placeholder="e.g. Strict 2-finger" maxlength="40">
+          <button id="presetSave" class="secondary">Save</button>
+          <span class="saved" id="presetMsg"></span>
+        </div>
+        <p class="sub" style="margin:6px 0 0">Loading a preset resets the results below so each configuration is measured fresh.
+          Run the idle test after loading to count false touches.</p>
+      </div>
+      <div>
+        <div class="row" style="justify-content:space-between"><b>Results since <span id="statSince">0 s</span> ago</b>
+          <button id="statsReset" class="secondary">Reset results</button></div>
+        <div class="stats">
+          <div class="stat"><div class="v" id="sPresses">0</div><div class="l">touches (<span id="sRate">0</span>/min)</div></div>
+          <div class="stat" id="sShortBox"><div class="v" id="sShort">0</div><div class="l">very short touches (&lt; 150 ms, likely false)</div></div>
+          <div class="stat"><div class="v" id="sDur">–</div><div class="l">median touch length</div></div>
+          <div class="stat"><div class="v" id="sMax">0</div><div class="l">most fingers at once</div></div>
+          <div class="stat"><div class="v" id="sRej">0%</div><div class="l">frames rejected as interference</div></div>
+          <div class="stat"><div class="v" id="sDrop">0</div><div class="l">clusters filtered out</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card wide">
+    <h2>Settings <button id="defaults" class="secondary" style="float:right">Reset to defaults</button><span class="saved" id="saved"></span></h2>
+    <div id="groups"></div>
+  </div>
+
+  <div class="card wide">
+    <h2>Screen position</h2>
+    <div class="row">
+      <span>Calibration: <b id="calState">–</b></span>
+      <a href="/calibrate" target="_blank" rel="noopener"><button>Open calibration page</button></a>
+      <button id="calClear" class="danger">Remove calibration</button>
+    </div>
+    <p class="sub" style="margin:4px 0 10px">Open the calibration page on the big touchscreen (drag the window there) and tap the 9 targets.
+      It corrects offset, scale and tilt so touches land under your finger. Presets and "Reset to defaults" keep it.</p>
+    <div class="checks">
+      <label><input type="checkbox" id="flip_x"> Flip left/right</label>
+      <label><input type="checkbox" id="flip_y"> Flip top/bottom</label>
+    </div>
+    <p class="sub" style="margin:0">Changing a flip after calibrating invalidates the calibration; calibrate again afterwards.</p>
+  </div>
+
+  <div class="card">
+    <h2>Sensor grid (63 × 64, oriented like the screen)</h2>
+    <canvas id="heat" width="64" height="63"></canvas>
+    <div class="scale"></div>
+    <div class="legend"><span>below idle</span><span>no change</span><span>above idle</span></div>
+  </div>
+  <div class="card">
+    <h2>Touches and tracking on the screen</h2>
+    <canvas id="screen" width="640" height="400"></canvas>
+    <div class="legend"><span>Coloured line per finger · dashed ring = not yet confirmed</span><span id="last">no touches yet</span></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const FPS = 64;
+const ms = (v) => `${v} frame${v == 1 ? '' : 's'} (${Math.round(v * 1000 / FPS)} ms)`;
+const pct = (v) => `${Math.round(v * 100)}%`;
+
+// Settings UI is generated from this table. recal = applies after recalibration.
+const GROUPS = [
+  { title: 'Detection', hint: 'what counts as a touch', open: true, items: [
+    { k: 'threshold', label: 'Touch threshold (pressure)', min: 2, max: 40, step: 0.5, f: (v) => (+v).toFixed(1),
+      help: 'Strength needed to register a touch. Lower = lighter touches count, but more false touches.' },
+    { k: 'min_cells', label: 'Minimum touch size', min: 1, max: 12, step: 1, f: (v) => `${v} cells`,
+      help: 'Cells that must react together. Higher rejects small glitches.' },
+    { k: 'max_cells', label: 'Maximum touch size', min: 4, max: 300, step: 1, f: (v) => `${v} cells`,
+      help: 'Larger clusters are rejected. Lower it if panel flex or interference shows up as big touches.' },
+    { k: 'polarity', label: 'Signal direction', type: 'select', options: ['Rise or drop', 'Rise only', 'Drop only'],
+      help: 'Which direction of change counts. Restrict it if false touches mostly go one way on the sensor grid.' },
+  ]},
+  { title: 'Noise filtering', hint: 'reduce false signals', open: true, items: [
+    { k: 'temporal_frames', label: 'Temporal filter', min: 1, max: 9, step: 1, f: ms,
+      help: 'Median over this many frames. Higher removes flicker but adds lag.' },
+    { k: 'frame_reject_cells', label: 'Interference rejection', min: 10, max: 2000, step: 10, f: (v) => `> ${v} active cells`,
+      help: 'If more cells than this light up at once, the frame is treated as interference and skipped.' },
+    { k: 'edge_margin', label: 'Edge dead band', min: 0, max: 10, step: 1, f: (v) => `${v} cells`,
+      help: 'Ignore this many cells along every border, if the edges produce false touches.' },
+    { k: 'stuck_seconds', label: 'Stuck-spot removal', min: 0, max: 60, step: 1, f: (v) => (+v ? `after ${v} s` : 'off'),
+      help: 'A spot that stays active this long is learned as the new idle level. Fixes phantom touches that never go away.' },
+    { k: 'baseline_rate', label: 'Drift tracking speed', min: 0, max: 0.2, step: 0.005, f: (v) => `${(v * 100).toFixed(1)}%/frame`,
+      help: 'How quickly the idle level follows slow drift while nothing touches. Too high can learn a resting finger away.' },
+    { k: 'noise_floor', label: 'Noise floor', min: 0.2, max: 3, step: 0.1, f: (v) => (+v).toFixed(1), recal: true,
+      help: 'Minimum noise assumed for every cell. Higher makes very quiet cells less sensitive to tiny changes.' },
+    { k: 'glitch_mask', label: 'Glitchy-cell masking', min: 0, max: 0.3, step: 0.005, f: (v) => `spikes in > ${(v * 100).toFixed(1)}% of frames`, recal: true,
+      help: 'Cells that spike this often during calibration are ignored. Lower = more cells ignored, fewer false touches.' },
+  ]},
+  { title: 'Timing', hint: 'press and release', open: false, items: [
+    { k: 'press_frames', label: 'Press confirmation', min: 1, max: 15, step: 1, f: ms,
+      help: 'How long a touch must last before it counts. Longer = fewer false taps, slower response.' },
+    { k: 'release_frames', label: 'Release delay', min: 1, max: 30, step: 1, f: ms,
+      help: 'How long the signal may drop out before the touch ends. Longer keeps drags from breaking up.' },
+  ]},
+  { title: 'Tracking', hint: 'smooth, stable movement', open: false, items: [
+    { k: 'smoothing', label: 'Tracking smoothing', min: 0, max: 0.95, step: 0.05, f: pct,
+      help: 'Steadies the position. Higher = smoother but lags behind the finger.' },
+    { k: 'deadzone', label: 'Tracking dead zone', min: 0, max: 0.05, step: 0.0025, f: (v) => `${(v * 100).toFixed(2)}% of screen`,
+      help: 'Ignores tiny movements so a resting touch does not jitter.' },
+    { k: 'hysteresis', label: 'Hold sensitivity', min: 0.3, max: 1, step: 0.05, f: (v) => `${pct(v)} of threshold`,
+      help: 'A finger already down only needs this share of the threshold to stay down. Lower keeps drags alive without making new false touches easier.' },
+  ]},
+  { title: 'Multi-touch', hint: 'several fingers, fewer phantom fingers', open: true, items: [
+    { k: 'max_touches', label: 'Maximum fingers', min: 1, max: 10, step: 1, f: (v) => `${v} finger${v == 1 ? '' : 's'}`,
+      help: 'How many simultaneous touches are reported. The strongest win.' },
+    { k: 'extra_finger_factor', label: 'Extra finger strength', min: 1, max: 4, step: 0.1, f: (v) => `${(+v).toFixed(1)}× threshold`,
+      help: 'Additional fingers must be this much stronger than the threshold. Raise it to stop phantom second fingers.' },
+    { k: 'extra_press_frames', label: 'Extra finger confirmation', min: 1, max: 30, step: 1, f: ms,
+      help: 'How long an additional finger must last before it counts (the first finger uses Press confirmation).' },
+    { k: 'min_separation', label: 'Minimum finger spacing', min: 1, max: 20, step: 0.5, f: (v) => `${(+v).toFixed(1)} cells`,
+      help: 'Touches closer than this are one finger. Raise if one finger shows up as two; lower to allow close fingers.' },
+    { k: 'max_jump', label: 'Finger tracking range', min: 0.02, max: 0.5, step: 0.01, f: (v) => `${pct(v)} of screen`,
+      help: 'How far a finger may move between frames and keep its identity. Lower if fingers swap or noise steals a finger.' },
+  ]},
+];
+const ITEMS = Object.fromEntries(GROUPS.flatMap((g) => g.items).map((i) => [i.k, i]));
+let settings = {}, defaults = {}, measured = { idle: null, touch: null }, suggestion = null;
+
+function buildControls() {
+  const root = $('groups');
+  for (const g of GROUPS) {
+    const det = document.createElement('details'); det.className = 'group'; det.open = g.open;
+    const sum = document.createElement('summary'); sum.textContent = g.title;
+    const hint = document.createElement('span'); hint.className = 'hint'; hint.textContent = g.hint; sum.append(hint);
+    const body = document.createElement('div'); body.className = 'group-body';
+    for (const it of g.items) {
+      const wrap = document.createElement('div'); wrap.className = 'ctl';
+      const lab = document.createElement('label'); lab.htmlFor = it.k; lab.textContent = it.label;
+      if (it.recal) { const t = document.createElement('span'); t.className = 'recal-tag'; t.textContent = 'after recalibration'; lab.append(t); }
+      const out = document.createElement('output'); out.id = 'o_' + it.k;
+      let input;
+      if (it.type === 'select') {
+        input = document.createElement('select');
+        it.options.forEach((o, i) => { const op = document.createElement('option'); op.value = i; op.textContent = o; input.append(op); });
+        input.addEventListener('change', (e) => pushSettings({ [it.k]: +e.target.value }));
+      } else {
+        input = document.createElement('input'); input.type = 'range';
+        Object.assign(input, { min: it.min, max: it.max, step: it.step });
+        input.addEventListener('input', (e) => pushSettings({ [it.k]: +e.target.value }));
+      }
+      input.id = it.k;
+      const help = document.createElement('span'); help.className = 'help'; help.textContent = it.help;
+      wrap.append(lab, out, input, help); body.append(wrap);
+    }
+    det.append(sum, body); root.append(det);
+  }
+}
+
+function showSettings() {
+  for (const [k, it] of Object.entries(ITEMS)) {
+    if (settings[k] === undefined) continue;
+    $(k).value = settings[k];
+    const out = $('o_' + k);
+    out.textContent = it.type === 'select' ? '' : it.f(settings[k]);
+    out.classList.toggle('changed', defaults[k] !== undefined && settings[k] != defaults[k]);
+  }
+  $('flip_x').checked = !!settings.flip_x; $('flip_y').checked = !!settings.flip_y;
+  if (settings.threshold !== undefined) $('thrRead').textContent = (+settings.threshold).toFixed(1);
+}
+let saveTimer = null;
+function pushSettings(patch) {
+  Object.assign(settings, patch); showSettings();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const r = await fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings) });
+    if (r.ok) { settings = (await r.json()).settings; showSettings(); flash('saved', 'Saved'); }
+  }, 150);
+}
+function flash(id, text) { $(id).textContent = text; setTimeout(() => { $(id).textContent = ''; }, 1800); }
+for (const k of ['flip_x', 'flip_y']) $(k).addEventListener('change', (e) => pushSettings({ [k]: e.target.checked }));
+// Screen geometry (calibration, flips) is not a tuning value, so "Reset to defaults" leaves it alone.
+const GEOMETRY = ['calibration', 'flip_x', 'flip_y'];
+$('defaults').onclick = () => pushSettings(Object.fromEntries(Object.entries(defaults).filter(([k]) => !GEOMETRY.includes(k))));
+$('calClear').onclick = async () => {
+  if (!confirm('Remove the screen calibration? Touches go back to the uncorrected position.')) return;
+  const r = await post('/calibration/clear');
+  if (r.ok) { settings = (await (await fetch('/settings')).json()).settings; showSettings(); }
+};
+
+// ---------- presets ----------
+const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+function fillPresets(p, select) {
+  const sel = $('presetSel'), prev = select || sel.value; sel.replaceChildren();
+  for (const [label, names] of [['Built-in', Object.keys(p.builtin)], ['Saved', Object.keys(p.saved)]]) {
+    if (!names.length) continue;
+    const og = document.createElement('optgroup'); og.label = label;
+    for (const n of names) { const o = document.createElement('option'); o.value = n; o.textContent = n; o.dataset.saved = label === 'Saved'; og.append(o); }
+    sel.append(og);
+  }
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  updatePresetButtons();
+}
+function updatePresetButtons() { const o = $('presetSel').selectedOptions[0]; $('presetDelete').disabled = !o || o.dataset.saved !== 'true'; }
+$('presetSel').onchange = updatePresetButtons;
+$('presetLoad').onclick = async () => {
+  const r = await post('/presets/load', { name: $('presetSel').value });
+  if (r.ok) { const d = await r.json(); settings = d.settings; showSettings(); flash('presetMsg', `Loaded “${$('presetSel').value}”`); }
+};
+$('presetSave').onclick = async () => {
+  const name = $('presetName').value.trim(); if (!name) { flash('presetMsg', 'Enter a name first'); return; }
+  const r = await post('/presets/save', { name }); const d = await r.json();
+  if (r.ok) { fillPresets(d, name); $('presetName').value = ''; flash('presetMsg', `Saved “${name}”`); } else flash('presetMsg', d.error);
+};
+$('presetDelete').onclick = async () => {
+  const name = $('presetSel').value;
+  if (!confirm(`Delete the saved preset “${name}”?`)) return;
+  const r = await post('/presets/delete', { name }); if (r.ok) { fillPresets(await r.json()); flash('presetMsg', `Deleted “${name}”`); }
+};
+$('statsReset').onclick = () => post('/stats/reset');
+
+// ---------- measurement ----------
+$('mIdle').onclick = () => post('/measure/idle');
+$('mTouch').onclick = () => post('/measure/touch');
+$('useSuggest').onclick = () => suggestion && pushSettings({ threshold: suggestion });
+function updateMeasured(m) {
+  measured = m;
+  $('rIdle').textContent = m.idle
+    ? `Noise peak ${m.idle.max.toFixed(1)} (99%: ${m.idle.p99.toFixed(1)}) · false touches: ${m.idle.false_touches} (${m.idle.false_per_min}/min)`
+    : 'Not measured yet';
+  $('rIdle').style.color = m.idle && m.idle.false_touches ? 'var(--bad)' : '';
+  $('rTouch').textContent = m.touch ? `Touch strength: typical ${m.touch.p75.toFixed(1)}, strong ${m.touch.p90.toFixed(1)}, peak ${m.touch.max.toFixed(1)}` : 'Not measured yet';
+  suggestion = null;
+  if (m.idle && m.touch) {
+    if (m.touch.p75 > m.idle.max * 1.1) {
+      suggestion = Math.round(((m.idle.max + m.touch.p75) / 2) * 2) / 2;
+      $('suggestText').textContent = `Suggested: ${suggestion.toFixed(1)} (between noise peak and typical touch)`;
+    } else {
+      suggestion = Math.round(m.idle.max * 1.1 * 2) / 2;
+      $('suggestText').textContent = `Touches were not clearly stronger than noise. Safest: ${suggestion.toFixed(1)}; try firmer taps and measure again.`;
+    }
+  } else if (m.idle) {
+    suggestion = Math.round((m.idle.max * 1.3 + 1) * 2) / 2;
+    $('suggestText').textContent = `Suggested from idle only: ${suggestion.toFixed(1)}`;
+  }
+  $('useSuggest').disabled = suggestion === null;
+}
+
+// ---------- meter ----------
+function drawMeter(strength, down) {
+  const vals = [settings.threshold * 1.6, 20];
+  if (measured.touch) vals.push(measured.touch.p90 * 1.15);
+  if (measured.idle) vals.push(measured.idle.max * 1.3);
+  const max = Math.max(...vals), at = (v) => `${Math.min(v / max, 1) * 100}%`;
+  $('fill').style.width = at(strength);
+  $('fill').classList.toggle('below', strength < settings.threshold);
+  $('markThr').style.left = at(settings.threshold);
+  const labels = [[0, '0'], [settings.threshold, 'threshold'], [max, max.toFixed(0)]];
+  for (const [id, key, src] of [['markIdle', 'idle', 'max'], ['markTouch', 'touch', 'p75']]) {
+    const v = measured[key] && measured[key][src];
+    $(id).hidden = !v; if (v) { $(id).style.left = at(v); labels.push([v, key === 'idle' ? 'noise peak' : 'your touch']); }
+  }
+  $('meterLabels').replaceChildren(...labels.map(([v, t]) => {
+    const s = document.createElement('span'); s.textContent = t;
+    s.style.left = `clamp(14px, ${Math.min(v / max, 1) * 100}%, calc(100% - 24px))`; return s; }));
+  $('strength').textContent = strength.toFixed(1);
+  $('touchBadge').textContent = down ? (down > 1 ? `${down} FINGERS` : 'TOUCH') : 'no touch';
+  $('touchBadge').classList.toggle('on', !!down);
+}
+
+// ---------- heatmap and screen ----------
+const FINGER_COLORS = ['#7ee2a8', '#63b3ed', '#f6ad55', '#f687b3', '#b794f4', '#4fd1c5', '#fc8181', '#faf089', '#90cdf4', '#c6f6d5'];
+const fingerColor = (id) => FINGER_COLORS[id % FINGER_COLORS.length];
+const hctx = $('heat').getContext('2d'), img = hctx.createImageData(64, 63);
+const scr = $('screen'), sctx = scr.getContext('2d');
+let clearedId = 0, lastId = 0;
+
+function color(v) {
+  const a = Math.min(Math.abs(v) / 20, 1);
+  return v >= 0 ? [11 + a * 228, 13 + a * 55, 16 + a * 52] : [11 + a * 48, 13 + a * 117, 16 + a * 230];
+}
+function drawHeat(z) {
+  for (let r = 0; r < 63; r++) for (let c = 0; c < 64; c++) {
+    const [R, G, B] = color(z[r * 64 + c]);
+    const x = settings.flip_x ? c : 63 - c, y = settings.flip_y ? 62 - r : r, i = (y * 64 + x) * 4;
+    img.data[i] = R; img.data[i + 1] = G; img.data[i + 2] = B; img.data[i + 3] = 255;
+  }
+  hctx.putImageData(img, 0, 0);
+}
+function drawScreen(d) {
+  const W = scr.width, H = scr.height;
+  sctx.fillStyle = '#0b0d10'; sctx.fillRect(0, 0, W, H);
+  sctx.strokeStyle = '#2c333c'; sctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    sctx.beginPath(); sctx.moveTo(W * i / 4, 0); sctx.lineTo(W * i / 4, H); sctx.stroke();
+    sctx.beginPath(); sctx.moveTo(0, H * i / 4); sctx.lineTo(W, H * i / 4); sctx.stroke();
+  }
+  const fresh = (h) => h.id > clearedId;
+  for (const h of d.hits) {
+    if (h.age > 8 || !fresh(h)) continue;
+    sctx.globalAlpha = 1 - h.age / 8; sctx.fillStyle = fingerColor(h.finger);
+    sctx.beginPath(); sctx.arc(h.x * W, h.y * H, 9 + (h.age / 8) * 12, 0, 7); sctx.fill();
+  }
+  sctx.globalAlpha = 1;
+  const pressedAfterClear = new Set(d.hits.filter(fresh).map((h) => h.finger));
+  sctx.lineWidth = 3; sctx.lineJoin = sctx.lineCap = 'round';
+  for (const [fid, trail] of Object.entries(d.trails)) {
+    if (trail.length < 2 || !pressedAfterClear.has(+fid)) continue;
+    sctx.strokeStyle = fingerColor(+fid); sctx.globalAlpha = 0.85;
+    sctx.beginPath(); trail.forEach(([x, y], i) => i ? sctx.lineTo(x * W, y * H) : sctx.moveTo(x * W, y * H)); sctx.stroke();
+  }
+  sctx.globalAlpha = 1;
+  sctx.setLineDash([4, 4]); sctx.strokeStyle = '#8b95a3'; sctx.lineWidth = 1.5;
+  for (const c of d.candidates) { sctx.beginPath(); sctx.arc(c.x * W, c.y * H, 14, 0, 7); sctx.stroke(); }
+  sctx.setLineDash([]);
+  for (const t of d.touches) {
+    const x = t.x * W, y = t.y * H, col = fingerColor(t.id);
+    sctx.strokeStyle = col; sctx.lineWidth = 2.5;
+    sctx.beginPath(); sctx.arc(x, y, 20, 0, 7); sctx.stroke();
+    sctx.beginPath(); sctx.moveTo(x - 30, y); sctx.lineTo(x + 30, y); sctx.moveTo(x, y - 30); sctx.lineTo(x, y + 30); sctx.stroke();
+    sctx.fillStyle = col; sctx.font = '600 13px system-ui';
+    sctx.fillText(`#${t.slot + 1}`, x + 22, y - 22);
+  }
+  const last = d.hits.filter(fresh).at(-1);
+  $('last').textContent = last ? `last touch: x ${(last.x * 100).toFixed(0)}%, y ${(last.y * 100).toFixed(0)}%` : 'no touches yet';
+}
+
+function showStats(s) {
+  $('statSince').textContent = s.seconds < 120 ? `${s.seconds} s` : `${Math.round(s.seconds / 60)} min`;
+  $('sPresses').textContent = s.presses; $('sRate').textContent = s.presses_per_min;
+  $('sShort').textContent = s.short; $('sShortBox').classList.toggle('bad', s.short > 0 && s.short >= s.presses / 3);
+  $('sDur').textContent = s.median_duration === null ? '–' : `${s.median_duration} s`;
+  $('sMax').textContent = s.max_fingers; $('sRej').textContent = `${s.rejected_pct}%`; $('sDrop').textContent = s.dropped;
+}
+
+// ---------- stream ----------
+function onData(d) {
+  drawHeat(d.z); drawScreen(d); drawMeter(d.strength, d.touches.length); showStats(d.stats);
+  $('fingers').textContent = d.touches.length; $('activeCells').textContent = d.active_cells;
+  $('status').textContent = d.status; $('status').className = d.status === 'live' ? 'live' : 'busy';
+  $('fps').textContent = d.fps; $('masked').textContent = d.masked;
+  $('recalBanner').classList.toggle('show', d.needs_recal);
+  $('calState').textContent = d.calibration.active ? 'in progress…' : d.calibrated ? 'on' : 'off (uncorrected)';
+  $('calState').className = d.calibrated ? 'good-text' : '';
+  $('calClear').disabled = !d.calibrated;
+  if (JSON.stringify(d.measured) !== JSON.stringify(measured)) updateMeasured(d.measured);
+  for (const [k, bar] of [['idle', 'pIdle'], ['touch', 'pTouch']])
+    $(bar).style.width = d.measuring === k ? `${d.measure_progress * 100}%` : (measured[k] ? '100%' : '0');
+  const busy = d.status !== 'live';
+  for (const id of ['mIdle', 'mTouch', 'recal', 'recal2']) $(id).disabled = busy;
+  if (d.hits.length) lastId = d.hits[d.hits.length - 1].id;
+}
+const recal = () => post('/recalibrate');
+$('recal').onclick = recal; $('recal2').onclick = recal;
+$('clear').onclick = () => { clearedId = lastId; };
+
+buildControls();
+fetch('/settings').then((r) => r.json()).then((d) => { settings = d.settings; defaults = d.defaults; showSettings(); });
+fetch('/presets').then((r) => r.json()).then((p) => fillPresets(p));
+const es = new EventSource('/stream');
+es.onmessage = (ev) => onData(JSON.parse(ev.data));
+es.onerror = () => { $('status').textContent = 'disconnected'; $('status').className = 'busy'; };
+</script>
+</body>
+</html>
