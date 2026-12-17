@@ -9,8 +9,8 @@ the cell), so touches are found by comparing each frame with a per-cell baseline
 normalised by that cell's own noise. Every separate cluster is one finger.
 
 Pipeline: FrameReader (USB) -> TouchDetector (clusters per frame, noise filters)
--> Tracker (stable finger IDs, press/release debouncing) -> uinput
-(Linux multi-touch protocol B: slots + tracking IDs, plus single-touch fallback).
+-> Tracker (stable finger IDs, press/release debouncing) -> Linux uinput
+or macOS CoreGraphics single-pointer output.
 
 This was reverse-engineered from captures only; the protocol is not documented.
 No commands are ever sent to the device: it is only read from.
@@ -26,6 +26,7 @@ Keep fingers off the screen for the first 2 seconds (baseline calibration).
 
 import argparse
 import json
+import signal
 import sys
 import time
 from dataclasses import asdict, dataclass, field, fields
@@ -153,7 +154,10 @@ class FrameReader:
     """Reads the bulk stream and yields aligned 63x64 sensor frames."""
 
     def __init__(self):
-        self.dev = usb.core.find(idVendor=VID, idProduct=PID)
+        try:
+            self.dev = usb.core.find(idVendor=VID, idProduct=PID)
+        except usb.core.NoBackendError as exc:
+            raise RuntimeError("No libusb backend. On macOS install it with: brew install libusb") from exc
         if self.dev is None:
             sys.exit("MTouch2 (0547:2001) not found")
         try:
@@ -161,15 +165,32 @@ class FrameReader:
                 self.dev.detach_kernel_driver(0)
         except (NotImplementedError, usb.core.USBError):
             pass
-        self.dev.set_configuration()
-        usb.util.claim_interface(self.dev, 0)
+        try:
+            # Avoid resetting an already configured controller (notably on macOS).
+            try:
+                configured = self.dev.get_active_configuration()
+            except usb.core.USBError:
+                configured = None
+            if configured is None:
+                self.dev.set_configuration()
+            usb.util.claim_interface(self.dev, 0)
+        except BaseException:
+            usb.util.dispose_resources(self.dev)
+            raise
         self.buf = bytearray()
 
-    def frames(self):
+    def close(self):
+        usb.util.dispose_resources(self.dev)
+
+    def frames(self, deadline=None, on_timeout=None):
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             try:
                 self.buf += bytes(self.dev.read(EP_IN, FRAME * 4, timeout=1000))
             except usb.core.USBTimeoutError:
+                if on_timeout is not None:
+                    on_timeout()
                 continue
             while True:
                 i = self.buf.find(HEADER_SIG)
@@ -309,9 +330,16 @@ class TouchDetector:
                 continue
             kept.append(b)
         kept = kept[: s.max_touches]
-        if not kept and s.baseline_rate:
-            # Track slow drift only while nothing touches the screen.
-            self.base = (1 - s.baseline_rate) * self.base + s.baseline_rate * m
+        if s.baseline_rate:
+            # A held finger must not freeze drift tracking across the entire
+            # panel. Protect accepted touch regions, not isolated rejected
+            # spikes (those must still be learned as noise, as before).
+            occupied = np.zeros((ROWS, COLS), bool)
+            for b in kept:
+                occupied |= ((np.abs(yy - b['row']) <= HOLD_RADIUS) &
+                             (np.abs(xx - b['col']) <= HOLD_RADIUS))
+            quiet = ~occupied
+            self.base[quiet] += s.baseline_rate * (m[quiet] - self.base[quiet])
         return kept
 
     def _update_stuck(self, active, m):
@@ -380,21 +408,41 @@ def apply_homography(h, x, y):
 def fit_homography(src, dst):
     """Least-squares perspective transform mapping src points to dst points (>= 4 pairs).
 
-    With exactly 3 pairs, or points that cannot support a perspective fit, an
-    affine transform is fitted instead. Returns the 9 matrix entries, row-major.
+    Exactly 3 pairs use an affine fit. Degenerate or non-finite data is rejected.
+    Normalised DLT keeps the perspective fit numerically stable.
     """
     src, dst = np.asarray(src, float), np.asarray(dst, float)
+    if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 2 or len(src) < 3:
+        raise ValueError("Calibration needs at least 3 matching pairs of 2D points")
+    if not np.isfinite(src).all() or not np.isfinite(dst).all():
+        raise ValueError("Calibration points must be finite")
+    if any(np.linalg.matrix_rank(np.column_stack([p, np.ones(len(p))])) < 3 for p in (src, dst)):
+        raise ValueError("Calibration points must cover the screen, not a line or one spot")
     if len(src) >= 4:
+        def normalise(points):
+            centre = points.mean(axis=0)
+            scale = np.sqrt(2) / np.sqrt(np.mean(np.sum((points - centre) ** 2, axis=1)))
+            t = np.array([[scale, 0, -scale * centre[0]],
+                          [0, scale, -scale * centre[1]], [0, 0, 1]])
+            return (points - centre) * scale, t
+
+        ns, ts = normalise(src)
+        nd, td = normalise(dst)
         rows = []
-        for (x, y), (u, v) in zip(src, dst):
+        for (x, y), (u, v) in zip(ns, nd):
             rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y, -u])
             rows.append([0, 0, 0, x, y, 1, -v * x, -v * y, -v])
-        h = np.linalg.svd(np.array(rows))[2][-1]
+        a = np.array(rows)
+        if np.linalg.matrix_rank(a) < 8:
+            raise ValueError("Calibration points cannot determine a perspective transform")
+        h = np.linalg.inv(td) @ np.linalg.svd(a)[2][-1].reshape(3, 3) @ ts
+        h = h.ravel()
         if abs(h[8]) > 1e-9:
             h = h / h[8]
             if abs(np.linalg.det(h.reshape(3, 3))) > 1e-9:
                 return [float(v) for v in h]
-    # affine fallback: [u v] = [x y 1] @ M
+        raise ValueError("Calibration produced a singular perspective transform")
+    # affine fit: [u v] = [x y 1] @ M
     a = np.column_stack([src, np.ones(len(src))])
     m, *_ = np.linalg.lstsq(a, dst, rcond=None)
     return [float(m[0, 0]), float(m[1, 0]), float(m[2, 0]),
@@ -462,8 +510,8 @@ class Tracker:
             t, (nx, ny) = self.tracks[ti], points[pi]
             t.row, t.col = blobs[pi]["row"], blobs[pi]["col"]
             t.hits, t.misses = t.hits + 1, 0
-            if max(abs(nx - t.x), abs(ny - t.y)) >= s.deadzone:
-                a = s.smoothing
+            if self.raw or max(abs(nx - t.x), abs(ny - t.y)) >= s.deadzone:
+                a = 0 if self.raw else s.smoothing
                 t.x, t.y = a * t.x + (1 - a) * nx, a * t.y + (1 - a) * ny
             if not self._press_if_ready(t, self.tracks, events) and t.down:
                 events.append(self._event("move", t))
@@ -504,6 +552,26 @@ class Tracker:
     @staticmethod
     def _event(kind, t):
         return {"type": kind, "id": t.id, "slot": t.slot, "x": t.x, "y": t.y}
+
+
+def require_idle(frames, detector, tracker, seconds=8, clock=None, settle_seconds=0.5):
+    """Check a hands-off baseline before allowing macOS desktop input."""
+    clock = clock or time.monotonic
+    started, count = clock() + settle_seconds, 0
+    for frame in frames:
+        events = tracker.step(detector.update(frame, tracker.hold_points()))
+        now = clock()
+        if now < started:
+            continue  # fill the temporal filter after baseline calibration
+        count += 1
+        if detector.rejected or tracker.active or any(event['type'] == 'press' for event in events):
+            raise RuntimeError('Idle safety check failed: sensor noise or a touch was detected. '
+                               'Desktop input remains off. Keep hands off and press Start to retry.')
+        if now - started >= seconds:
+            if count < seconds * 20:
+                raise RuntimeError('Idle safety check failed: too few sensor frames. Desktop input remains off.')
+            return count
+    raise RuntimeError('Idle safety check ended before it could finish. Desktop input remains off.')
 
 
 class MultiTouchDevice:
@@ -553,50 +621,128 @@ class MultiTouchDevice:
             ui.write(e.EV_ABS, e.ABS_Y, int(first.y * ABS_MAX))
         ui.syn()
 
+    def close(self):
+        self.ui.close()
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--debug", action="store_true", help="print touch events instead of driving uinput")
-    ap.add_argument("--seconds", type=float, default=0, help="stop after N seconds (0 = forever)")
+    ap.add_argument("--debug", action="store_true", help="print events without desktop input")
+    ap.add_argument("--seconds", type=float, default=0, help="stop after N seconds, including baseline (0 = forever)")
+    ap.add_argument("--display", type=int, help="macOS display ID for pointer output")
+    ap.add_argument("--list-displays", action="store_true", help="list macOS display IDs without opening USB")
+    ap.add_argument("--mode", choices=("touchscreen", "trackpad", "scroll"), default="touchscreen",
+                    help="macOS: absolute touchscreen, relative trackpad, or one-finger scrolling")
+    ap.add_argument("--gain", type=float, default=1.0, help="macOS trackpad movement multiplier (0.1–5)")
+    ap.add_argument("--scroll-gain", type=float, default=1.0, help="macOS scroll speed multiplier (0.1–5)")
+    ap.add_argument("--invert-scroll", action="store_true", help="reverse the default natural scroll direction")
+    ap.add_argument("--responsive", action="store_true", help="macOS: less smoothing, faster releases, firmer press confirmation")
+    ap.add_argument("--idle-check", type=float, default=None,
+                    help="macOS: quiet check before enabling input (default 8 seconds; 0 disables)")
     args = ap.parse_args()
+    if args.list_displays:
+        from macos_input import list_displays
+        try:
+            list_displays()
+        except (RuntimeError, OSError) as exc:
+            sys.exit(str(exc))
+        return
+    if args.display is not None and sys.platform != "darwin":
+        ap.error("--display is supported on macOS; use map-monitor.sh on Linux")
+    if sys.platform != "darwin" and (args.mode != "touchscreen" or args.responsive
+                                    or args.gain != 1 or args.scroll_gain != 1 or args.invert_scroll):
+        ap.error("Input modes and pointer gain options require macOS")
+    if not all(np.isfinite(v) and 0.1 <= v <= 5 for v in (args.gain, args.scroll_gain)):
+        ap.error("--gain and --scroll-gain must be finite and between 0.1 and 5")
+    if not np.isfinite(args.seconds) or args.seconds < 0:
+        ap.error("--seconds must be finite and non-negative")
+    if args.idle_check is not None and (not np.isfinite(args.idle_check) or not 0 <= args.idle_check <= 60):
+        ap.error("--idle-check must be between 0 and 60 seconds")
+    if args.idle_check is not None and sys.platform != 'darwin':
+        ap.error("--idle-check requires macOS")
 
+    # SIGTERM follows the same cleanup path as Ctrl+C, including mouse-up.
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
     settings = Settings.load()
+    responsive = {"smoothing": 0.1, "deadzone": 0.001, "press_frames": 2,
+                  "release_frames": 3, "min_separation": 2.0, "extra_press_frames": 3}
+    if args.responsive:
+        settings.update(responsive)
     print(f"Settings: {settings.as_dict()}", flush=True)
+    reader, dev = None, None
     try:
+        # Fail on permissions/display selection before claiming the USB controller.
+        if not args.debug:
+            if sys.platform == "darwin":
+                from macos_input import MacPointerDevice
+                dev = MacPointerDevice(args.display, mode=args.mode, gain=args.gain,
+                                       scroll_gain=args.scroll_gain, natural_scroll=not args.invert_scroll)
+            elif sys.platform == "linux":
+                dev = MultiTouchDevice()
+            else:
+                raise RuntimeError("Desktop output supports Linux and macOS; use --debug here")
         reader = FrameReader()
-    except usb.core.USBError as exc:
-        # Under systemd this exits non-zero and the service retries a few seconds later.
-        sys.exit(f"Can't open the touchscreen ({exc.strerror}); the demo or another driver copy "
-                 "probably has it. Will work once that is closed.")
-    det = TouchDetector(settings)
-    tracker = Tracker(settings)
-    frames = reader.frames()
-    print("Calibrating - keep the screen untouched for 2 seconds...", flush=True)
-    masked = det.calibrate([next(frames) for _ in range(128)])
-    print(f"Calibrated ({masked} noisy cells ignored). Ready.", flush=True)
-
-    dev = None if args.debug else MultiTouchDevice()
-    print("Touchscreen input device created." if dev else "Debug mode: printing events only.", flush=True)
-    t0 = time.time()
-    settings_mtime = SETTINGS_FILE.stat().st_mtime if SETTINGS_FILE.exists() else None
-    for n, frame in enumerate(frames):
-        if args.seconds and time.time() - t0 > args.seconds:
-            break
-        if n % FPS == 0 and SETTINGS_FILE.exists():
-            # Pick up changes to settings.json (e.g. edited by hand) without a restart.
-            mtime = SETTINGS_FILE.stat().st_mtime
-            if mtime != settings_mtime:
-                settings_mtime = mtime
-                settings.update(Settings.load().as_dict())
-                print("Reloaded settings.json", flush=True)
-        events = tracker.step(det.update(frame, tracker.hold_points()))
-        if args.debug:
-            for ev in events:
-                if ev["type"] != "move":
-                    print(f"{time.time() - t0:6.2f}s {ev['type']:7s} finger {ev['id']} slot {ev['slot']} "
-                          f"x={ev['x']:.3f} y={ev['y']:.3f}", flush=True)
-        else:
-            dev.report(events, tracker.active)
+        det = TouchDetector(settings)
+        tracker = Tracker(settings)
+        deadline = time.monotonic() + args.seconds if args.seconds else None
+        frames = reader.frames(deadline=deadline,
+            on_timeout=dev.suspend if sys.platform == "darwin" and dev is not None else None)
+        print("Calibrating - keep the screen untouched for 2 seconds...", flush=True)
+        baseline = []
+        for _ in range(128):
+            frame = next(frames, None)
+            if frame is None:
+                return
+            baseline.append(frame)
+        masked = det.calibrate(baseline)
+        print(f"Calibrated ({masked} noisy cells ignored).", flush=True)
+        if dev is not None and sys.platform == 'darwin':
+            idle_seconds = 8 if args.idle_check is None else args.idle_check
+            if idle_seconds:
+                print(f'Checking idle sensor for {idle_seconds:g} seconds; keep hands off. Input is still off.', flush=True)
+                require_idle(frames, det, tracker, seconds=idle_seconds)
+                print('Idle safety check passed.', flush=True)
+        print(f"Desktop {args.mode} output ready." if sys.platform == "darwin" and dev else
+              "Touchscreen input device created." if dev else "Debug mode: printing events only.", flush=True)
+        t0 = time.monotonic()
+        next_stats = t0 + 15
+        settings_mtime = SETTINGS_FILE.stat().st_mtime if SETTINGS_FILE.exists() else None
+        for n, frame in enumerate(frames):
+            if n % FPS == 0 and SETTINGS_FILE.exists():
+                mtime = SETTINGS_FILE.stat().st_mtime
+                if mtime != settings_mtime:
+                    settings_mtime = mtime
+                    settings.update(Settings.load().as_dict())
+                    if args.responsive:
+                        settings.update(responsive)
+                    print("Reloaded settings.json", flush=True)
+            events = tracker.step(det.update(frame, tracker.hold_points()))
+            if args.debug:
+                for ev in events:
+                    if ev["type"] != "move":
+                        print(f"{time.monotonic() - t0:6.2f}s {ev['type']:7s} finger {ev['id']} slot {ev['slot']} "
+                              f"x={ev['x']:.3f} y={ev['y']:.3f}", flush=True)
+            else:
+                if sys.platform == 'darwin' and det.rejected:
+                    dev.reject_noise()
+                dev.report(events, tracker.active)
+                if sys.platform == 'darwin' and time.monotonic() >= next_stats:
+                    print('INPUT_STATS ' + json.dumps(dict(dev.statistics, noise_paused=dev.noise_paused)), flush=True)
+                    next_stats = time.monotonic() + 15
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except (usb.core.USBError, RuntimeError, OSError) as exc:
+        sys.exit(f"Driver stopped: {exc}")
+    finally:
+        try:
+            if dev is not None:
+                dev.close()
+        finally:
+            if reader is not None:
+                reader.close()
 
 
 if __name__ == "__main__":

@@ -2,6 +2,11 @@
 # Remove the MTouch2 service, monitor mapping and udev rule installed by install.sh.
 # The driver files in this folder and settings.json are left in place.
 set -euo pipefail
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "This script is for Linux. See README.md for macOS setup and --list-displays." >&2
+  exit 1
+fi
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 systemctl --user disable --now mtouch2.service 2>/dev/null || true

@@ -10,6 +10,11 @@
 #        ./map-monitor.sh --clear    remove the mapping (GNOME then guesses)
 set -euo pipefail
 
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "This script is for Linux. See README.md for macOS setup and --list-displays." >&2
+  exit 1
+fi
+
 SCHEMA="org.gnome.desktop.peripherals.touchscreen:/org/gnome/desktop/peripherals/touchscreens/0547:2001/"
 
 monitors() {

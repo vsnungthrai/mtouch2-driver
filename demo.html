@@ -67,12 +67,24 @@
   <span class="pill">Status: <b id="status">connecting…</b></span>
   <span class="pill">Frames/s: <b id="fps">–</b></span>
   <span class="pill">Ignored noisy cells: <b id="masked">–</b></span>
-  <span class="pill">Touches: <b id="count">0</b></span>
+  <span class="pill">Touch starts: <b id="count">0</b></span>
+  <span class="pill">Active fingers: <b id="activeCount">0</b></span>
   <button id="recal" title="Re-learn the idle level. Keep the screen untouched for 2 s.">Recalibrate baseline</button>
   <button id="clear" class="secondary">Clear drawing</button>
 </div>
 
 <div class="layout">
+  <div class="card">
+    <h2>Sensor grid (63 × 64, oriented like the screen)</h2>
+    <canvas id="heat" width="64" height="63"></canvas>
+    <div class="scale"></div>
+    <div class="legend"><span>below idle</span><span>no change</span><span>above idle</span></div>
+  </div>
+  <div class="card">
+    <h2>Touches and tracking on the screen</h2>
+    <canvas id="screen" width="640" height="400"></canvas>
+    <div class="legend"><span>Line = current stroke · dots = touch starts (fade after 8 s)</span><span id="last">no touches yet</span></div>
+  </div>
   <div class="card wide">
     <h2>Touch calibration</h2>
     <div class="calib">
@@ -152,17 +164,7 @@
     </div>
   </div>
 
-  <div class="card">
-    <h2>Sensor grid (63 × 64, oriented like the screen)</h2>
-    <canvas id="heat" width="64" height="63"></canvas>
-    <div class="scale"></div>
-    <div class="legend"><span>below idle</span><span>no change</span><span>above idle</span></div>
-  </div>
-  <div class="card">
-    <h2>Touches and tracking on the screen</h2>
-    <canvas id="screen" width="640" height="400"></canvas>
-    <div class="legend"><span>Line = current stroke · dots = touch starts (fade after 8 s)</span><span id="last">no touches yet</span></div>
-  </div>
+
 </div>
 
 <script>
@@ -296,13 +298,21 @@ function drawScreen(d, touch) {
     sctx.strokeStyle = 'rgba(126,226,168,0.85)'; sctx.lineWidth = 3; sctx.lineJoin = sctx.lineCap = 'round';
     sctx.beginPath(); trail.forEach(([x, y], i) => i ? sctx.lineTo(x * W, y * H) : sctx.moveTo(x * W, y * H)); sctx.stroke();
   }
-  if (touch) {
+  // Draw every active finger, rather than letting an old/noisy first finger
+  // hide the position of a newly detected one.
+  const markers = d.touches.length ? d.touches.map(t => ({ ...t, down: true }))
+    : d.candidates.map(t => ({ ...t, down: false }));
+  for (const touch of markers) {
     const x = touch.x * W, y = touch.y * H;
     sctx.strokeStyle = touch.down ? '#7ee2a8' : '#8b95a3'; sctx.lineWidth = 2;
     sctx.setLineDash(touch.down ? [] : [4, 4]);
     sctx.beginPath(); sctx.arc(x, y, 18, 0, 7); sctx.stroke();
     sctx.beginPath(); sctx.moveTo(x - 28, y); sctx.lineTo(x + 28, y); sctx.moveTo(x, y - 28); sctx.lineTo(x, y + 28); sctx.stroke();
     sctx.setLineDash([]);
+    if (touch.down) {
+      sctx.fillStyle = '#7ee2a8';
+      sctx.beginPath(); sctx.arc(x, y, 5, 0, 7); sctx.fill();
+    }
   }
 }
 
@@ -314,6 +324,7 @@ es.onmessage = (ev) => {
   drawHeat(d.z); drawScreen(d, touch); drawMeter(d.strength, touch && touch.down);
   $('status').textContent = d.status; $('status').className = d.status === 'live' ? 'live' : 'busy';
   $('fps').textContent = d.fps; $('masked').textContent = d.masked;
+  $('activeCount').textContent = d.touches.length;
   if (JSON.stringify(d.measured) !== JSON.stringify(measured)) updateMeasured(d.measured);
   $('pIdle').style.width = d.measuring === 'idle' ? `${d.measure_progress * 100}%` : (measured.idle ? '100%' : '0');
   $('pTouch').style.width = d.measuring === 'touch' ? `${d.measure_progress * 100}%` : (measured.touch ? '100%' : '0');

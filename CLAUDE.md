@@ -5,6 +5,70 @@ this file covers what you need to change the code safely.
 
 ## What this is
 
+### macOS branch additions
+
+`codex/macos-calibration` starts from `add-mtouch2-driver`, not the placeholder
+`main`. macOS uses the same USB/detection pipeline, with `macos_input.py` for
+mouse/scroll CoreGraphics output via stdlib ctypes. Native system multitouch
+is not implemented. See `MACOS.md` and the macOS section of `README.md`.
+`--list-displays` lists native display IDs; `--display ID` selects pointer output.
+`--debug --seconds N` reads without posting events and bounds timeouts as well
+as successful reads. Keep the read-only USB and no-reconnect rules below.
+
+Use `.venv/bin/python -m unittest discover -s tests -v` for regression tests.
+`fit_homography` now normalises DLT inputs and rejects degenerate data (three
+pairs still use affine fitting). Calibration resets raw tracks, bypasses
+smoothing/dead zone, and rejects fits above 4% residual or with a horizon across
+the sensor rectangle. Full screen is required by the calibration UI.
+`calibrate.sh` supports macOS; the other shell scripts explicitly require Linux.
+Do not enable desktop pointer output in automated tests; mock the native API.
+
+Mac input modes: `--mode touchscreen|trackpad|scroll`; relative/scroll speeds
+use `--gain` and `--scroll-gain`, and `--invert-scroll` reverses scrolling.
+`--responsive` applies runtime overrides for smoothing 0.1, deadzone 0.001,
+press confirmation 2, release 3, separation 2 and extra-finger confirmation 3.
+These overrides survive live reloads and do not overwrite the main settings.
+Physical mouse movement suspends sensor output until all fingers lift. USB read
+timeouts call the output's `suspend()` to release any held button; no reconnect
+was introduced. `tools/macos_control.py` serves start/stop and mode/speed controls
+on loopback port 8793, owns at most one driver child, and stores local preferences
+in ignored `settings.macos.json`. It starts with input stopped and terminates
+its child gracefully on exit. `macos-control.html` is its browser page.
+
+Touchscreen is the controller's startup default even after temporary trackpad
+or scroll use. `keyboard` in its preferences is `auto|always|off` (default auto).
+In touchscreen mode it owns an optional `.build/mtouch2-keyboard` child as well
+as the USB driver. Stop and pointer-driver exit close the helper. Build it with
+`bash tools/build-keyboard.sh` from `macos/TouchKeyboard.swift` using installed
+Swift/AppKit/SwiftUI; no third-party packages. The nonactivating panel only
+queries focused-element roles and bounds, never text values or keystrokes.
+Do not add logging of text, passwords or clipboard data. Its `--self-test`
+checks show/hide policy without posting keys; `--check` reports permissions.
+The helper publishes PID/timestamp/tap and individual key rectangles (no labels)
+in ignored `.build/touch-keyboard.json`. Key geometry is rounded to display points
+and uses the window's content layout rectangle (without full-size titlebar
+overlap) to avoid titlebar offsets. MacPointerDevice accepts one
+keyboard finger at a time, confirming a key with at least three matching fresh
+readings and 70% of up to five samples, then clicking its centre on release.
+Missed frames reset unconfirmed samples. Secondary blobs, ambiguous/short taps
+and contacts beginning within 140 ms of release are ignored. Physical takeover,
+suspend and hidden/moved key geometry cancel pending taps. Only the middle header
+handle moves the panel. General
+touchscreen drags require 24 display points of travel before their first move.
+Ordinary macOS touches now also need three consistent fresh positions (within
+48 display points of their median) before a release click or drag is allowed.
+Tap duration is 40 ms–1.2 s, with a 120 ms release-echo interval. Shutdown and
+suspension cancel pending taps. A confirmed deliberate drag can exceed 1.2 s.
+Mac startup includes a half-second filter settle and an eight-second quiet
+check after baseline calibration (`--idle-check`, default 8; 0 explicitly bypasses).
+It fails closed on noise, touches or an inadequate stream. Debug/Linux skip it.
+Three-plus fresh blobs or detector frame interference suspend Mac output until
+one continuous second without contacts. INPUT_STATS contains counts only, no
+text/key labels, every 15 seconds; the controller exposes them in /status.
+`Start MTouch2.command` / `tools/launch_macos.py` reuse or launch the controller.
+`tools/diagnose_idle.py` reads without posting desktop input; `tools/replay_idle.py`
+replays its trace through a fake graphics API. Reports remain in ignored .build/.
+
 A userspace Linux driver for the **TouchPlanet MTouch2** USB touch frame
 (`0547:2001`, vendor-specific interface class 255, no kernel driver). The
 protocol was reverse-engineered from captures; nothing is documented by the
@@ -85,8 +149,10 @@ asking.
    components with `k ≤ size ≤ max_cells`, where `k = min(min_cells, 9)` →
    merge blobs closer than
    `min_separation` → extra-finger rule (`extra_finger_factor`) → keep
-   `max_touches`. Baseline moves by `baseline_rate` only on frames with no blobs;
-   cells active longer than `stuck_seconds` are absorbed into the baseline.
+   `max_touches`. Baseline moves by `baseline_rate` outside accepted touch
+   regions (a square of radius `HOLD_RADIUS` around each blob); rejected isolated
+   spikes still adapt. A held touch no longer freezes the entire panel's
+   baseline. Cells active longer than `stuck_seconds` are absorbed into it.
    `self.strength` (meter value) is the highest level reached by `min_cells`
    cells within one 3×3 neighbourhood, comparable with `threshold`.
 4. `Tracker.step(blobs)`: greedy nearest-neighbour matching within `max_jump`;
@@ -132,7 +198,7 @@ asking.
 | GET | `/stream` | Server-Sent Events, ~20/s: `z` (63×64 signed deviation, clipped ±60), `strength`, `active_cells`, `touches`, `candidates`, `trails`, `hits`, `stats`, `fps`, `masked`, `status`, `needs_recal`, `measuring`, `measure_progress`, `measured`, `calibration`, `calibrated` |
 | POST | `/recalibrate` | re-learn the baseline |
 | POST | `/measure/idle`, `/measure/touch` | 5 s hands-off test (also counts false touches) / 3 s touch strength |
-| POST | `/calibration/start\|back\|cancel\|save\|clear` | 9-target calibration (`CAL_TAPS = 2`, `CAL_AGREE = 0.06`) |
+| POST | `/calibration/start\|arm\|confirm\|back\|cancel\|save\|clear` | 9-target calibration; arm each target, confirm its two taps explicitly |
 | GET / POST | `/presets`, `/presets/save\|load\|delete` | presets |
 | POST | `/stats/reset` | reset the results panel |
 
@@ -154,7 +220,8 @@ worker, and exits with a clear message if either is busy (it detects the
 
 ## Verifying changes
 
-There is no test suite. Use these, from the repo root:
+The macOS branch adds regression tests (`.venv/bin/python -m unittest discover
+-s tests -v`). Also use these, from the repo root:
 
 ```bash
 python3 -c "import ast; [ast.parse(open(f).read()) for f in ('mtouch2d.py', 'demo.py')]"
@@ -162,7 +229,7 @@ for f in install.sh uninstall.sh map-monitor.sh calibrate.sh; do bash -n "$f" ||
 python3 tools/tapmap.py captures/tap.bin.gz        # expect (29, 32) first
 python3 tools/tapmap.py captures/tap_tl.bin.gz     # expect (4, 62) first
 python3 tools/simulate.py fingers                  # UI without hardware, port 8792
-python3 tools/simulate.py calibration              # open :8792/calibrate, click Start within ~5 s of launch
+python3 tools/simulate.py calibration              # open :8792/calibrate; Start, then Space/Enter per target
 ```
 
 `tools/simulate.py` runs a copy of the demo in a temporary directory with its

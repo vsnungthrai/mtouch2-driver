@@ -5,9 +5,9 @@ Usage: tools/simulate.py [fingers|calibration] [--port N]
 
   fingers      1-3 fingers moving in circles plus random weak phantom spikes
                (tests detection, multi-touch tracking and the noise filters)
-  calibration  taps each of the 9 calibration targets twice through a known
-               distortion, starting ~6 s after launch; open /calibrate and click
-               Start right away. The saved transform should match DISTORTION.
+  calibration  taps the currently armed target through a known distortion.
+               Open /calibrate, Start, then Space to arm and Enter to confirm
+               each target. The saved transform should match DISTORTION.
 
 The demo runs from a temporary copy with its own settings.json and presets.json,
 so the real settings are never touched. Default port: 8792.
@@ -51,20 +51,24 @@ def fingers_frames():
         yield f.astype(np.float32)
 
 
-def calibration_frames():
+def calibration_frames(calibration):
     inv = np.linalg.inv(DISTORTION)
     inv = (inv / inv[2, 2]).ravel()
     rng = np.random.default_rng(0)
     base = rng.integers(20, 230, (63, 64)).astype(np.float32)
     yy, xx = np.mgrid[0:63, 0:64]
-    t = 0
+    tick = 0
     while True:
         f = base + rng.normal(0, 0.4, (63, 64))
-        t += 1
-        k = (t - 400) // 40  # each tap: 20 frames down, 20 up
-        if t > 400 and k < 18 and (t - 400) % 40 < 20:
-            rx, ry = mtouch2d.apply_homography(inv, *TARGETS[k // 2])
-            f += 14 * np.exp(-((yy - ry * 62) ** 2 + (xx - (63 - rx * 63)) ** 2) / 2.5)
+        if calibration.accepting:
+            # Leave a quiet gap before the first tap and between subsequent
+            # taps, including the tracker's delayed release.
+            if 32 <= tick % 72 < 52:
+                rx, ry = mtouch2d.apply_homography(inv, *TARGETS[calibration.idx])
+                f += 14 * np.exp(-((yy - ry * 62) ** 2 + (xx - (63 - rx * 63)) ** 2) / 2.5)
+            tick += 1
+        else:
+            tick = 0
         time.sleep(1 / 64)
         yield f.astype(np.float32)
 
@@ -80,6 +84,9 @@ def main():
         def frames(self):
             return source()
 
+        def close(self):
+            pass
+
     app = Path(tempfile.mkdtemp(prefix="mtouch2-sim-"))
     for name in ("demo.py", "demo.html", "demo-full.html", "calibrate.html"):
         if (ROOT / name).exists():
@@ -89,7 +96,10 @@ def main():
     sys.path.insert(0, str(app))
     sys.argv = ["demo.py", "--port", port]
     print(f"Simulated touchscreen ({mode}); settings in {app}")
-    runpy.run_path(str(app / "demo.py"), run_name="__main__")
+    runtime = runpy.run_path(str(app / "demo.py"), run_name="mtouch2_sim")
+    if mode == "calibration":
+        source = lambda: calibration_frames(runtime["state"].calibration)
+    runtime["main"]()
 
 
 if __name__ == "__main__":

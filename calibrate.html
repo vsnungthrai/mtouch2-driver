@@ -33,7 +33,9 @@
   <ol>
     <li>Click <b>Start</b>; the page goes full screen.</li>
     <li>Keep your hands off the touchscreen for a moment.</li>
-    <li>Nine targets appear one at a time. Tap the centre of each target <b>firmly, twice</b>.</li>
+    <li>For each target, lift your hands and press <kbd>Space</kbd> to arm it.</li>
+    <li>Within 8 seconds, tap its centre <b>firmly, twice</b>, pausing with your finger lifted between taps.</li>
+    <li>Press <kbd>Enter</kbd> only if both counted taps were yours. If one counted itself, press <kbd>Backspace</kbd> to discard them.</li>
     <li>Review the result and press <kbd>Enter</kbd> to save.</li>
   </ol>
   <p id="introWarn" class="warn"></p>
@@ -48,7 +50,7 @@
 <div class="panel" id="done" hidden>
   <h1>Calibration result</h1>
   <p id="quality"></p>
-  <p>Lines show how far each tap was from its target after correction.</p>
+  <p>Labels show each calibration tap's error after correction. Check fresh taps after saving.</p>
   <button id="save">Save (Enter)</button>
   <button id="redoLast" class="secondary">Redo last target (Backspace)</button>
   <button id="restart" class="secondary">Start over (R)</button>
@@ -57,10 +59,10 @@
 <div class="panel" id="saved" hidden>
   <h1 class="good">Saved</h1>
   <p>The driver will use this calibration. You can close this page.</p>
-  <p>If you started with <code>calibrate.sh</code>, press <kbd>Ctrl+C</kbd> in its terminal to restart the driver.</p>
+  <p>Press <kbd>Ctrl+C</kbd> in the calibration terminal when done. On macOS, start the pointer driver again manually.</p>
 </div>
 
-<div class="keys" id="keys" hidden><kbd>Backspace</kbd> redo target · <kbd>R</kbd> start over · <kbd>Esc</kbd> cancel</div>
+<div class="keys" id="keys" hidden><kbd>Space</kbd> arm target · <kbd>Enter</kbd> confirm two taps · <kbd>Backspace</kbd> discard target · <kbd>R</kbd> restart · <kbd>Esc</kbd> cancel</div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -89,14 +91,15 @@ function draw() {
     if (i < cal.idx) { ctx.fillStyle = '#2f855a'; ctx.beginPath(); ctx.arc(x, y, 6 * s, 0, 7); ctx.fill(); }
     else if (i === cal.idx && !cal.result) {
       const pulse = flash > 0 ? 1 + flash * 0.6 : 1;
-      target(x, y, 34 * pulse, flash > 0 ? '#ffb347' : '#ffffff', 3);
+      const color = cal.awaiting_confirmation ? '#7ee2a8' : cal.armed ? '#ffffff' : '#8b95a3';
+      target(x, y, 34 * pulse, flash > 0 ? '#ffb347' : color, 3);
       for (let k = 0; k < cal.need; k++) {   // tap progress dots under the target
         ctx.fillStyle = k < cal.taps[i] ? '#ffb347' : '#3a434e';
         ctx.beginPath(); ctx.arc(x + (k - (cal.need - 1) / 2) * 22 * s, y + 70 * s, 7 * s, 0, 7); ctx.fill();
       }
     } else if (!cal.result) { ctx.fillStyle = '#3a434e'; ctx.beginPath(); ctx.arc(x, y, 4 * s, 0, 7); ctx.fill(); }
   });
-  if (cal.result) {
+  if (cal.result && cal.result.errors) {
     cal.targets.forEach(([tx, ty], i) => {
       const e = cal.result.errors[i], x = tx * W, y = ty * H;
       const col = e < 0.015 ? '#7ee2a8' : e < 0.04 ? '#ffb347' : '#fc8181';
@@ -114,18 +117,25 @@ function render() {
   $('keys').hidden = !(cal && cal.active);
   $('done').hidden = !(cal && cal.result);
   if (collecting) {
-    $('msg').textContent = `Target ${cal.idx + 1} of ${cal.total}`;
+    const phase = cal.awaiting_confirmation ? 'confirm with Enter' : cal.armed ? 'tap now' : 'press Space to arm';
+    $('msg').textContent = `Target ${cal.idx + 1} of ${cal.total} · ${phase}`;
     $('sub').textContent = cal.message;
     // keep the text away from the target in the middle of the screen
     $('hud').style.top = cal.targets[cal.idx][1] === 0.5 ? '30%' : '50%';
   }
   if (cal && cal.result) {
+    $('save').disabled = !cal.result.valid;
+    if (!cal.result.errors) {
+      $('quality').textContent = cal.result.reason;
+      draw();
+      return;
+    }
     const mean = cal.result.mean * 100, max = cal.result.max * 100;
     const cls = max < 1.5 ? 'good' : max < 4 ? 'warn' : 'bad';
     const word = max < 1.5 ? 'Very good' : max < 4 ? 'Usable' : 'Poor – consider redoing the red targets';
     $('quality').innerHTML = '';
     const b = document.createElement('b'); b.className = cls; b.textContent = word;
-    $('quality').append(b, ` · average error ${mean.toFixed(1)}% of the screen, worst ${max.toFixed(1)}%`);
+    $('quality').append(b, ` · fit error: average ${mean.toFixed(1)}% of the screen, worst ${max.toFixed(1)}%. ${cal.result.reason || 'Verify with fresh taps after saving.'}`);
   }
   draw();
 }
@@ -143,10 +153,20 @@ setInterval(() => { if (flash > 0) { flash = Math.max(0, flash - 0.1); draw(); }
 
 async function start() {
   $('saved').hidden = true;
-  await post('start');
-  // Full screen is a nicety: don't wait on it (some browsers never settle the promise).
-  if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  // Request during the click gesture, before awaiting network activity. The
+  // targets must cover the entire display for desktop pointer calibration.
+  try {
+    if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
+    if (!document.fullscreenElement) throw new Error('Full screen is required');
+    const r = await post('start');
+    if (!r.ok) throw new Error('Could not start calibration');
+  } catch (e) {
+    $('introWarn').textContent = `Could not start: ${e.message}. Allow full screen and try again.`;
+  }
 }
+addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && cal && cal.active) post('cancel');
+});
 async function save() {
   const r = await post('save');
   if (r.ok) { $('saved').hidden = false; cal = null; render(); if (document.fullscreenElement) document.exitFullscreen(); }
@@ -154,12 +174,15 @@ async function save() {
 $('start').onclick = start;
 $('save').onclick = save;
 $('redoLast').onclick = () => post('back');
-$('restart').onclick = () => post('start');
+$('restart').onclick = start;
 addEventListener('keydown', (e) => {
+  if (e.repeat) return;
   if (!cal || !cal.active) { if (e.key === 'Enter' && $('saved').hidden) start(); return; }
   if (e.key === 'Enter' && cal.result) save();
+  else if (e.key === 'Enter' && cal.awaiting_confirmation && !e.repeat) post('confirm');
+  else if (e.key === ' ') { e.preventDefault(); if (!e.repeat) post('arm'); }
   else if (e.key === 'Backspace') { e.preventDefault(); post('back'); }
-  else if (e.key === 'r' || e.key === 'R') post('start');
+  else if (e.key === 'r' || e.key === 'R') start();
   else if (e.key === 'Escape') { post('cancel'); if (document.fullscreenElement) document.exitFullscreen(); }
 });
 resize();

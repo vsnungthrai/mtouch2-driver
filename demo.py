@@ -28,7 +28,7 @@ import json
 import sys
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -44,6 +44,10 @@ GEOMETRY_KEYS = ("calibration", "flip_x", "flip_y")
 CAL_TARGETS = [[x, y] for y in (0.1, 0.5, 0.9) for x in (0.1, 0.5, 0.9)]
 CAL_TAPS = 2  # agreeing taps needed per target
 CAL_AGREE = 0.06  # taps further apart than this (fraction of screen) are retaken
+CAL_MAX_ERROR = 0.04  # reject fits with a residual above 4% of the screen
+CAL_QUIET_SECONDS = 0.4
+CAL_ARM_SECONDS = 8.0
+CAL_MAX_TAP_SECONDS = 1.5
 
 
 class Calibration:
@@ -59,18 +63,88 @@ class Calibration:
         self.points = [None] * len(CAL_TARGETS)  # accepted raw position per target
         self.result = None
         self.message = ""
+        self.armed_until = 0.0
+        self.awaiting_confirmation = False
+        self.last_activity = time.monotonic()
+        self.episode = None
+        self.rejected = 0
 
     @property
     def collecting(self):
         return self.active and self.idx < len(CAL_TARGETS)
 
+    @property
+    def accepting(self):
+        return (self.collecting and not self.awaiting_confirmation
+                and time.monotonic() < self.armed_until)
+
     def start(self):
         self.reset()
         self.active = True
-        self.message = "Tap the target firmly"
+        self.message = "Lift your hands, then press Space to arm this target"
+
+    def arm(self, now=None):
+        now = time.monotonic() if now is None else now
+        if not self.collecting or self.awaiting_confirmation:
+            raise ValueError("Confirm this target with Enter or redo it with Backspace")
+        if now - self.last_activity < CAL_QUIET_SECONDS:
+            raise ValueError("Wait for a quiet gap with all fingers lifted, then press Space")
+        self.armed_until = now + CAL_ARM_SECONDS
+        self.episode = None
+        self.message = "Armed: tap this target twice, lifting fully between taps"
+
+    def observe(self, events, active, now=None):
+        """Accept at most one sample per isolated, fresh press-to-release episode.
+
+        Called once per sensor frame, not once per release event. Multiple
+        fingers releasing in the same frame can never masquerade as two taps.
+        """
+        now = time.monotonic() if now is None else now
+        quiet_for = now - self.last_activity
+        if events or active:
+            self.last_activity = now
+        if not self.collecting or self.awaiting_confirmation:
+            self.episode = None
+            return
+        if now >= self.armed_until:
+            if self.armed_until:
+                self.message = "Tap window expired. Lift, then press Space to arm again"
+            self.armed_until = 0.0
+            self.episode = None
+            return
+        presses = [e for e in events if e['type'] == 'press']
+        if self.episode is None and (presses or active):
+            valid = len(presses) == 1 and len(active) == 1 and quiet_for >= CAL_QUIET_SECONDS
+            self.episode = {"id": presses[0]['id'] if presses else None,
+                            "started": now, "points": [], "invalid": not valid}
+        episode = self.episode
+        if episode is None:
+            return
+        for e in events:
+            if e['id'] != episode['id']:
+                episode['invalid'] = True
+            elif e['type'] in ('press', 'release'):
+                episode['points'].append([e['x'], e['y']])
+        for t in active:
+            if t.id != episode['id']:
+                episode['invalid'] = True
+            else:
+                episode['points'].append([t.x, t.y])
+        if active:
+            return
+        self.episode = None
+        points = np.asarray(episode['points'])
+        valid = (not episode['invalid'] and len(points) > 0
+                 and now - episode['started'] <= CAL_MAX_TAP_SECONDS
+                 and np.max(np.ptp(points, axis=0)) <= CAL_AGREE)
+        if valid:
+            self.add_sample(np.median(points, axis=0))
+        else:
+            self.rejected += 1
+            self.message = "Ignored overlapping, unsettled or unstable touch. Lift, then tap again"
 
     def add_sample(self, xy):
-        if not self.collecting:
+        if not self.collecting or self.awaiting_confirmation:
             return
         s = self.samples[self.idx]
         s.append([float(xy[0]), float(xy[1])])
@@ -82,10 +156,20 @@ class Calibration:
             del s[:-1]  # taps disagree: keep only the newest and ask for another
             self.message = "Those taps didn't agree - tap the target again"
             return
-        self.points[self.idx] = np.median(pts, axis=0).tolist()
+        self.awaiting_confirmation = True
+        self.armed_until = 0.0
+        self.message = "Two taps recorded. Enter confirms this target; Backspace discards them"
+
+    def confirm(self):
+        if not self.collecting or not self.awaiting_confirmation:
+            raise ValueError("Two agreeing taps must be recorded before confirming")
+        self.points[self.idx] = np.median(self.samples[self.idx][-CAL_TAPS:], axis=0).tolist()
         self.idx += 1
+        self.awaiting_confirmation = False
+        self.armed_until = 0.0
+        self.episode = None
         if self.collecting:
-            self.message = "Next target"
+            self.message = "Target confirmed. Lift, then press Space to arm the next target"
         else:
             self.fit()
 
@@ -100,19 +184,37 @@ class Calibration:
             self.idx -= 1
         self.samples[self.idx] = []
         self.points[self.idx] = None
-        self.message = "Target cleared - tap it again"
+        self.awaiting_confirmation = False
+        self.armed_until = 0.0
+        self.episode = None
+        self.last_activity = time.monotonic()
+        self.message = "Target cleared. Lift, then press Space to arm it"
 
     def fit(self):
         src, dst = self.points, CAL_TARGETS
-        h = mtouch2d.fit_homography(src, dst)
+        try:
+            h = mtouch2d.fit_homography(src, dst)
+        except ValueError as exc:
+            self.result = {"valid": False, "reason": str(exc)}
+            self.message = "Calibration failed - redo targets or start over"
+            return
         fitted = [mtouch2d.apply_homography(h, x, y) for x, y in src]
         err = [float(np.hypot(fx - tx, fy - ty)) for (fx, fy), (tx, ty) in zip(fitted, dst)]
-        self.result = {"matrix": h, "errors": err, "max": max(err), "mean": float(np.mean(err))}
-        self.message = "Done - review and save"
+        # The denominator is linear: consistent sign at the corners guarantees
+        # there is no perspective horizon anywhere inside the sensor rectangle.
+        w = [h[6] * x + h[7] * y + h[8] for x, y in ((0, 0), (1, 0), (0, 1), (1, 1))]
+        valid = (min(w) > 1e-6 or max(w) < -1e-6) and max(err) <= CAL_MAX_ERROR
+        self.result = {"matrix": h, "errors": err, "max": max(err), "mean": float(np.mean(err)),
+                       "valid": bool(valid), "reason": "" if valid else "Unreliable fit: redo the targets or start over"}
+        self.message = "Done - review and save" if valid else self.result["reason"]
 
     def as_dict(self):
         return {"active": self.active, "idx": self.idx, "total": len(CAL_TARGETS), "targets": CAL_TARGETS,
                 "taps": [len(s) for s in self.samples], "need": CAL_TAPS, "message": self.message,
+                "armed": self.accepting, "awaiting_confirmation": self.awaiting_confirmation,
+                "can_arm": (self.collecting and not self.awaiting_confirmation
+                            and time.monotonic() - self.last_activity >= CAL_QUIET_SECONDS),
+                "rejected": self.rejected,
                 "result": self.result}
 PRESETS_FILE = HERE / "presets.json"
 MEASURE_FRAMES = {"idle": 5 * mtouch2d.FPS, "touch": 3 * mtouch2d.FPS}
@@ -240,6 +342,18 @@ def finish_measurement():
 
 
 def worker(reader):
+    try:
+        run_worker(reader)
+    except Exception as exc:
+        with state.lock:
+            state.status = f"Touchscreen stopped: {exc}. Restart the demo."
+            state.touches, state.candidates = [], []
+        print(state.status, file=sys.stderr, flush=True)
+    finally:
+        reader.close()
+
+
+def run_worker(reader):
     frames = reader.frames()
     det = mtouch2d.TouchDetector(state.settings)
     while True:
@@ -254,7 +368,15 @@ def worker(reader):
         n, t_fps = 0, time.time()
         while not state.recal.is_set():
             blobs = det.update(next(frames), tracker.hold_points())
-            tracker.raw = state.calibration.collecting
+            collecting = state.calibration.collecting
+            if tracker.raw != collecting:
+                # Old calibrated/smoothed tracks must never enter a raw fit.
+                tracking_settings = (replace(state.settings,
+                    press_frames=max(3, state.settings.press_frames),
+                    extra_press_frames=max(3, state.settings.extra_press_frames))
+                    if collecting else state.settings)
+                tracker = mtouch2d.Tracker(tracking_settings)
+                tracker.raw = collecting
             events = tracker.step(blobs)
             n += 1
             if time.time() - t_fps >= 1:
@@ -278,11 +400,12 @@ def worker(reader):
                                                      "x": pt[0], "y": pt[1]}])[-40:]
                     elif ev["type"] == "move" and tid in state.trails:
                         state.trails[tid] = (state.trails[tid] + [pt])[-300:]
-                    elif ev["type"] == "release" and state.calibration.collecting:
-                        # one calibration sample = median position over the whole touch
-                        state.calibration.add_sample(np.median(state.trails.get(tid, [pt]), axis=0))
-                # keep trails of the 10 most recent fingers only
-                for old in sorted(state.trails)[:-10]:
+                state.calibration.observe(events, tracker.active)
+                # Keep active fingers even when many newer candidates failed
+                # confirmation; otherwise a long-lived stroke disappears.
+                active_ids = {t.id for t in tracker.active}
+                recent = sorted(tid for tid in state.trails if tid not in active_ids)[-10:]
+                for old in set(state.trails) - active_ids - set(recent):
                     del state.trails[old]
                 state.touches = [{"id": t.id, "slot": t.slot, "x": t.x, "y": t.y} for t in tracker.active]
                 state.candidates = [dict(zip("xy", mtouch2d.to_screen(b["row"], b["col"], state.settings)))
@@ -428,14 +551,27 @@ class Handler(BaseHTTPRequestHandler):
         cal = state.calibration
         with state.lock:
             if action == "start":
+                if state.status != "live":
+                    self.send_json({"error": "Wait until the sensor is live before calibrating"}, 409)
+                    return
                 cal.start()
+            elif action in ("arm", "confirm"):
+                if state.status != "live":
+                    self.send_json({"error": "Sensor is not live; restart the demo if disconnected"}, 409)
+                    return
+                try:
+                    getattr(cal, action)()
+                except ValueError as exc:
+                    cal.message = str(exc)
+                    self.send_json({"error": str(exc)}, 409)
+                    return
             elif action == "back":
                 cal.back()
             elif action == "cancel":
                 cal.reset()
             elif action == "save":
-                if not cal.result:
-                    self.send_json({"error": "calibration not finished"}, 409)
+                if not cal.result or not cal.result.get("valid"):
+                    self.send_json({"error": "calibration unfinished or unreliable; redo targets"}, 409)
                     return
                 apply_settings({"calibration": cal.result["matrix"]})
                 cal.reset()
@@ -479,6 +615,8 @@ BUSY_HINT = ("Another copy of the demo or driver is probably still running "
 
 
 def driver_service_active():
+    if sys.platform != "linux":
+        return False
     import subprocess
 
     try:
@@ -496,14 +634,14 @@ def main():
         sys.exit(f"Port {PORT} is in use ({exc.strerror}). {BUSY_HINT} Or pick another with --port.")
     try:
         reader = mtouch2d.FrameReader()
-    except mtouch2d.usb.core.USBError as exc:
+    except (mtouch2d.usb.core.USBError, RuntimeError, SystemExit) as exc:
         server.server_close()
         if driver_service_active():
             sys.exit("The touchscreen driver service (mtouch2) is using the touchscreen.\n"
                      f"  To calibrate:  {HERE / 'calibrate.sh'}   (pauses and restarts it for you)\n"
                      "  To use the demo:  systemctl --user stop mtouch2   then run the demo again;\n"
                      "                    afterwards: systemctl --user start mtouch2")
-        sys.exit(f"Can't open the touchscreen ({exc.strerror}). {BUSY_HINT}")
+        sys.exit(f"Can't open the touchscreen ({exc}). {BUSY_HINT}")
     threading.Thread(target=worker, args=(reader,), daemon=True).start()
     print(f"Demo on http://localhost:{PORT}", flush=True)
     try:

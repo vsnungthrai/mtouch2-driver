@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MTouch2 Mac controls</title>
+<style>
+:root{color-scheme:dark;font:16px/1.5 system-ui;background:#111820;color:#edf4ff}body{max-width:780px;margin:40px auto;padding:0 24px}h1{font-size:28px;margin-bottom:4px}.sub,small{color:#a9becf}main{border:1px solid #33414e;background:#19232d;border-radius:16px;padding:24px;margin:24px 0}label{display:block;margin:18px 0 6px}select,input[type=range]{width:100%;font:inherit}select{padding:10px;background:#111820;border:1px solid #4b6072;border-radius:8px;color:inherit}input[type=range]{accent-color:#7ee2a8}button{font:inherit;padding:12px 24px;border:0;border-radius:8px;cursor:pointer}#start{background:#7ee2a8;color:#102319}#stop{background:#d75353;color:white;margin-left:12px}button:disabled{opacity:.4;cursor:default}#status{padding:14px;border-left:4px solid #7ee2a8;background:#111820;border-radius:6px}#help{min-height:72px;color:#c7d7e5}.check{display:flex;gap:10px;align-items:center}.check input{width:18px;height:18px}output{float:right;color:#7ee2a8}.error{color:#ffb4b4}small{display:block;margin-top:14px}
+</style>
+</head>
+<body>
+<h1>MTouch2 Mac controls</h1>
+<div class="sub">Touchscreen is the startup default. Trackpad and scroll remain available when you need them.</div>
+<main>
+<div id="status" role="status">Connecting…</div>
+<small>After Start, leave the touchscreen untouched for about 12 seconds while it checks for noise.</small>
+<small id="inputStats">Touch clicks: 0 · Noise pauses: 0</small>
+<label for="mode">Input mode</label>
+<select id="mode"><option value="touchscreen">Touchscreen — point and draw directly under your finger</option><option value="trackpad">Trackpad — move, tap to click, two fingers to scroll</option><option value="scroll">Scroll — one finger scrolls the window under the cursor</option></select>
+<p id="help"></p>
+<label for="display">Touchscreen display</label><select id="display"><option value="">Auto (one connected display)</option></select>
+<label for="gain">Pointer speed <output id="gainValue">1.00×</output></label><input id="gain" type="range" min="0.25" max="3" step="0.05" value="1">
+<label for="scrollGain">Scroll speed <output id="scrollValue">1.00×</output></label><input id="scrollGain" type="range" min="0.25" max="3" step="0.05" value="1">
+<label class="check"><input id="responsive" type="checkbox" checked>Faster response, less smoothing</label>
+<label class="check"><input id="invert" type="checkbox">Reverse scroll direction</label>
+<label for="keyboard">On-screen keyboard (touchscreen mode)</label>
+<select id="keyboard"><option value="auto">Automatic — appears for recognised text fields</option><option value="always">Always visible — useful for apps with custom text fields</option><option value="off">Off</option></select>
+<small id="keyboardStatus" role="status">Keyboard off.</small>
+<p><button id="start" disabled>Start</button><button id="stop" disabled>Stop input</button></p>
+<p><button id="showKeyboard">Show keyboard</button><button id="hideKeyboard" disabled>Hide keyboard</button></p>
+<small>Show opens the keyboard manually. Automatic appearance resumes the next time you press Start.</small>
+<div id="error" class="error" role="alert"></div>
+<small>Press Stop input before changing mode or speed, calibration, or USB capture. Moving your normal mouse pauses touch input until all fingers lift. Escape stops input while this page has focus. A disconnect stops the driver; reconnect and press Start.</small>
+</main>
+<label for="typingTest">Try the touch keyboard here</label>
+<textarea id="typingTest" rows="2" placeholder="Tap here to type…" style="box-sizing:border-box;width:100%;font:inherit;padding:14px;border-radius:10px;background:#19232d;color:inherit;border:1px solid #4b6072"></textarea>
+<p class="sub">If two fingers are not detected reliably, choose Scroll mode. This controller cannot restore the sensor's missing signal from a stationary finger.</p>
+<script>
+const $=id=>document.getElementById(id);
+const help={trackpad:'Slide one finger to move the cursor. A short tap clicks at its current position. Two fingers scroll. To drag: tap, then quickly tap again and hold while moving.',touchscreen:'Touch positions map to the screen. Tap to click and drag to draw. Two fingers switch to scrolling; lift both before starting a new gesture.',scroll:'Position the cursor over the page with your normal mouse. Then slide one finger on the touch surface to scroll. This mode does not click.'};
+let loaded=false,pending=false,displayKey='';
+function hints(){$('help').textContent=help[$('mode').value];$('gainValue').textContent=(+$('gain').value).toFixed(2)+'×';$('scrollValue').textContent=(+$('scrollGain').value).toFixed(2)+'×'}
+for(const id of ['mode','gain','scrollGain'])$(id).addEventListener('input',hints);
+function render(s){
+  $('status').textContent=s.message;
+  $('inputStats').textContent=`Touch clicks: ${s.input_stats?.mouse_down||0} · Noise pauses: ${s.input_stats?.noise_pauses||0}`;
+  $('keyboardStatus').textContent=s.keyboard?.message||'Keyboard off.';
+  const ids=JSON.stringify(s.displays||[]);
+  if(ids!==displayKey){const previous=$('display').value;displayKey=ids;$('display').replaceChildren(new Option('Auto (one connected display)',''));for(const d of s.displays||[])$('display').add(new Option(`${d.id}: ${d.width} × ${d.height}${d.builtin?' (built-in)':' (external)'}`,d.id));$('display').value=previous}
+  if(!loaded){const c=s.config;$('mode').value=c.mode;$('gain').value=c.gain;$('scrollGain').value=c.scroll_gain;$('responsive').checked=c.responsive;$('invert').checked=c.invert_scroll;$('keyboard').value=c.keyboard||'auto';$('display').value=c.display??'';loaded=true;hints()}
+  for(const id of ['mode','display','gain','scrollGain','responsive','invert','keyboard'])$(id).disabled=s.running||pending;
+  $('start').disabled=s.running||pending;$('stop').disabled=!s.running||pending;
+  $('showKeyboard').disabled=pending;$('hideKeyboard').disabled=pending||!s.keyboard?.running;
+}
+async function refresh(){try{const r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw new Error('Controller unavailable');render(await r.json())}catch(e){$('status').textContent='Controller disconnected';$('error').textContent=e.message;$('start').disabled=$('stop').disabled=true}}
+async function action(path){pending=true;$('error').textContent='';$('start').disabled=$('stop').disabled=true;const body={mode:$('mode').value,gain:+$('gain').value,scroll_gain:+$('scrollGain').value,responsive:$('responsive').checked,invert_scroll:$('invert').checked,keyboard:$('keyboard').value,display:$('display').value?+$('display').value:null};try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-MTouch2-Token':'__TOKEN__'},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw new Error(d.error)}catch(e){$('error').textContent=e.message}finally{pending=false;await refresh()}}
+$('start').onclick=()=>action('/start');$('stop').onclick=()=>action('/stop');$('showKeyboard').onclick=()=>action('/keyboard/show');$('hideKeyboard').onclick=()=>action('/keyboard/hide');addEventListener('keydown',e=>{if(e.key==='Escape'&&!pending)action('/stop')});hints();refresh();setInterval(refresh,1000);
+</script>
+</body>
+</html>

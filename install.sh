@@ -12,6 +12,11 @@
 # Run as your normal user, not with sudo.
 set -euo pipefail
 
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "This script is for Linux. See README.md for macOS setup and --list-displays." >&2
+  exit 1
+fi
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UNIT_DIR="$HOME/.config/systemd/user"
 # Must sort before 73-seat-late.rules, which turns the "uaccess" tag into a user ACL.

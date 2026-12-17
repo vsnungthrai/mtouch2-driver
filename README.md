@@ -1,5 +1,165 @@
 # MTouch2 userspace touchscreen driver
 
+This branch adds **experimental macOS support**: the USB demo and calibration
+tool, plus calibrated pointer output, relative trackpad control and scrolling. Linux retains virtual
+multi-touch output. macOS pointer output does **not** create native multi-touch
+events or system gestures. See [the feasibility assessment](MACOS.md).
+
+## Start here on macOS
+
+Use a regular Terminal window. The repository's `main` branch is only a
+placeholder; this work branches from `add-mtouch2-driver`.
+
+```bash
+cd mtouch2-driver
+brew install libusb
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+1. Connect both the controller's USB cable and the display's video cable. Power
+   the screen on. The controller must enumerate as `0547:2001`.
+2. Check USB reading without moving the pointer:
+
+   ```bash
+   .venv/bin/python mtouch2d.py --debug --seconds 20
+   ```
+
+   Keep hands off for the first two seconds, then try firm taps. You should see
+   press/release events. `not found` means the USB controller is not visible;
+   the display's HDMI cable alone does not connect the touch controller.
+3. Check the live demo: `.venv/bin/python demo.py`, then open
+   `http://127.0.0.1:8791`. Stop it with Ctrl+C when finished. For the full tuning
+   page, use the instructions below. The demo receives USB touches directly;
+   macOS/browser native touch support is not required.
+4. Calibrate: `./calibrate.sh`. Move the browser onto the touchscreen, click
+   Start and allow full screen. For each target, press Space to arm it, tap
+   twice with a pause between taps, then press Enter to confirm both taps were
+   yours. Backspace discards unwanted samples. Save the final result, then
+   press Ctrl+C in the terminal. Stop any pointer driver first;
+   on Mac it runs manually and this script does not stop it for you.
+5. Enable the terminal/Python process under **System Settings → Privacy &
+   Security → Accessibility**. Restart the terminal/command if needed. List
+   displays, then open the Mac control panel:
+
+   ```bash
+   .venv/bin/python mtouch2d.py --list-displays
+   bash tools/build-keyboard.sh           # builds the optional floating touch keyboard
+   .venv/bin/python tools/macos_control.py
+   ```
+
+   Open `http://127.0.0.1:8793`. Touchscreen is the startup default. Select the
+   display and press **Start**. Trackpad/scroll are temporary alternatives;
+   restarting the controller returns to touchscreen mode.
+   Leave the screen untouched for about **12 seconds**: calibration is followed
+   by a quiet-sensor check before input is enabled. A failed check leaves input
+   off and explains why; press Start again only after the screen is untouched.
+   **Stop input** stops the driver and releases the button. Stop before changing
+   speeds/mode or running calibration. Moving your normal mouse pauses sensor
+   input until all fingers lift, so you can recover without unplugging USB.
+   With several displays, explicit selection is required; verify the ID after
+   reconnecting displays. No login service is installed on macOS.
+
+After setup, double-click **Start MTouch2.command** in Finder to open the controls.
+It reuses an existing controller or starts one in a terminal. Keep that terminal
+open; Ctrl+C stops its controller. Terminal needs Accessibility permission when
+it launches the driver, even if Visual Studio Code already has that permission.
+
+### Checking random clicks
+
+The control page shows emitted touch clicks and noise pauses. After Start, leave
+the screen untouched and check that clicks remain at zero (counters update about
+every 15 seconds). Broad interference or three simultaneous blobs pause input
+until there has been one continuous second without contacts. Unsupported palm
+or three-finger input is also rejected this way. An idle check cannot guarantee
+that noise will not develop later.
+
+For a longer diagnostic, press **Stop input**, then run:
+
+```bash
+.venv/bin/python tools/diagnose_idle.py --seconds 600
+.venv/bin/python tools/replay_idle.py .build/idle-diagnostic.json
+```
+
+Keep the screen untouched throughout the diagnostic. It never sends desktop
+input or changes calibration. Reports contain sensor contact coordinates and
+stay in ignored `.build/`. USB errors stop the test without reconnecting.
+
+### Mac input modes
+
+| Mode | Behaviour |
+|---|---|
+| Trackpad | One finger moves the existing cursor relatively; a short tap clicks. Two fingers scroll. Tap, then quickly tap again and hold to drag. Relative movement can cross monitors. |
+| Touchscreen | Confirms a stable touch before clicking on lift. A deliberate movement starts a drag; two fingers switch to scrolling. Lift both to start another gesture. |
+| Scroll | One finger scrolls the window under the cursor without clicking. Use this if two-finger detection is unreliable. |
+
+The control panel has pointer/scroll speeds, reverse scrolling, and a faster
+response option. The latter lowers smoothing and release delay while requiring
+firmer press confirmation; it preserves calibration and the main settings file.
+Speeds and keyboard preferences are stored in local `settings.macos.json`. These are mouse and
+scroll-wheel gestures, not native pinch/rotate or system multi-finger gestures.
+The sensor's weak held-finger signal can still interrupt a long drag.
+
+### Automatic on-screen keyboard
+
+In touchscreen mode, **Automatic** shows the floating keyboard when an app
+exposes a focused text field through macOS Accessibility. It hides after focus
+moves to a non-text control. **Always visible** is a fallback for custom editors;
+**Off** disables the helper. Press Stop input before changing this option.
+The control page includes a text box for trying it.
+Its **Show keyboard** and **Hide keyboard** buttons work without stopping
+touchscreen input. These are manual overrides; Automatic resumes on the next
+Start. They are useful when an app does not expose its text fields properly.
+
+The keyboard is a native AppKit/SwiftUI panel that sends keys to the app
+you were editing without becoming its keyboard focus. It has a basic English
+QWERTY layout, numbers, punctuation, Shift/Caps, Delete, Return, arrows and
+modifier keys. Keys are enlarged for the sensor grid. Touch typing accepts one
+finger at a time: it confirms a stable key from several readings and clicks that
+key's centre when you lift your finger. Extra contacts and short release echoes
+are ignored; movement never becomes a drag or scroll. Separate taps still allow
+double letters. Move the panel using **Drag here to move** in its header,
+or resize it as needed. The panel moves away
+from small text fields when it opens, then keeps its position while you type.
+The whole visible key rectangle accepts taps. Automatic hiding waits for stable
+non-text focus and pauses while the pointer is over the keyboard, so brief
+focus changes do not dismiss it. Hide dismisses it until
+focus changes (or until restart in Always visible mode).
+
+The optional build uses the Mac's Swift compiler/Xcode command-line tools,
+with no extra Python packages. Run `bash tools/build-keyboard.sh` after changing
+`macos/TouchKeyboard.swift`; the binary and compiler cache stay in ignored
+`.build/`. Accessibility permission must cover the app launching the helper.
+It reads focused-element roles and bounds; it does not read field contents,
+passwords, the clipboard or physical keyboard input.
+
+Mac apps retain their desktop interfaces. This adds direct mouse-based touch,
+scrolling and a popup keyboard; it does not supply iPadOS, predictive typing,
+system touch events, or universal support for apps that omit accessibility
+metadata. The standard macOS Accessibility Keyboard remains a separate option.
+
+For direct command-line use (Ctrl+C stops input):
+
+```bash
+.venv/bin/python mtouch2d.py --display 2 --mode trackpad --responsive
+.venv/bin/python mtouch2d.py --display 2 --mode touchscreen --responsive
+.venv/bin/python mtouch2d.py --display 2 --mode scroll --scroll-gain 1.5
+```
+
+Replace display 2 with the current ID. `--gain` controls relative cursor speed;
+`--invert-scroll` reverses the default natural scroll direction. USB read
+timeouts suspend output and release a held button until a fresh gesture starts.
+
+Only one reader (driver, demo, calibration or capture) may run at once. No
+kernel extension, sudo, or firmware commands are needed for this implementation.
+The Linux install/uninstall/monitor scripts reject macOS; use the commands above.
+
+To exercise the UI without a controller:
+`.venv/bin/python tools/simulate.py fingers`, then open `http://127.0.0.1:8792`.
+To run hardware-free checks: `.venv/bin/python -m unittest discover -s tests -v`.
+
+The original Linux instructions follow.
+
 A Linux driver, live demo and calibration tool for the **TouchPlanet MTouch2** USB
 touch frame (USB ID `0547:2001`, shown by `lsusb` as *Anchor Chips, Inc. MTouch2*).
 
@@ -93,9 +253,12 @@ If touches land away from your finger, calibrate:
    demo server and opens `http://localhost:8791/calibrate` in your browser.
 2. Drag the browser window onto the touchscreen and click **Start**. Press F11
    if the page doesn't go full screen.
-3. Tap the centre of each of the 9 targets **firmly, twice**. If the two taps
-   disagree, the page asks for another.
-4. Review the result: each target shows its remaining error. Press **Enter** to
+3. For each target, lift your hands, wait half a second and press **Space** to
+   arm an 8-second tap window. Tap its centre **firmly, twice**, lifting and
+   pausing between taps. Press **Enter** only if both counted taps were yours;
+   **Backspace** discards the target's samples. Each target requires explicit
+   confirmation before advancing. If the two taps disagree, try again.
+4. Review the final result: each target shows its remaining error. Press **Enter** to
    save, **Backspace** to redo a target, **R** to start over, **Esc** to cancel.
 5. Go back to the terminal and press **Ctrl+C**; the driver restarts with the
    calibration.
